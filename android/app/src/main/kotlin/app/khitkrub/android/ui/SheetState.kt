@@ -41,6 +41,9 @@ interface SheetHost {
  * One open workbook on screen: the engine document, the scroll and zoom, the cell editor and the
  * keyboard. Every change bumps [revision], which redraws the grid and the toolbars.
  */
+private const val TILE_R = 64
+private const val TILE_C = 16
+
 class SheetState(doc: KhitKrubDocument, val host: SheetHost, zoom: Float, var readOnly: Boolean, var gridlines: Boolean) {
     var doc: KhitKrubDocument = doc
         private set
@@ -123,8 +126,21 @@ class SheetState(doc: KhitKrubDocument, val host: SheetHost, zoom: Float, var re
         return lo
     }
 
-    fun viewport(r0: Int, c0: Int, r1: Int, c1: Int): List<CellView> =
-        cache.getOrPut("$r0:$c0:$r1:$c1") { doc.viewport(r0.toUInt(), c0.toUInt(), r1.toUInt(), c1.toUInt()) }
+    /**
+     * The cells in a range, read from the engine in tiles of 64 rows × 16 columns that stay cached
+     * until the next change: scrolling only reads the tiles coming into view, once.
+     */
+    fun viewport(r0: Int, c0: Int, r1: Int, c1: Int): List<CellView> {
+        val out = ArrayList<CellView>()
+        for (tr in (r0 / TILE_R)..(r1 / TILE_R)) for (tc in (c0 / TILE_C)..(c1 / TILE_C)) {
+            val tile = cache.getOrPut("$tr:$tc") {
+                val a = tr * TILE_R; val b = tc * TILE_C
+                doc.viewport(a.toUInt(), b.toUInt(), (a + TILE_R - 1).toUInt(), (b + TILE_C - 1).toUInt())
+            }
+            for (cv in tile) if (cv.row.toInt() in r0..r1 && cv.col.toInt() in c0..c1) out.add(cv)
+        }
+        return out
+    }
 
     fun zoomTo(z: Float) { zoom = z.coerceIn(0.4f, 3f) }
 

@@ -4,7 +4,22 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
@@ -89,6 +104,15 @@ fun SheetGrid(
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
     val editorFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    var fling by remember { mutableStateOf<Job?>(null) }
+    // Text layouts, overflow widths, header labels and chart pictures, kept until the workbook
+    // or the zoom changes: a scroll frame only draws.
+    val layouts = remember { HashMap<Long, TextLayoutResult>() }
+    val widths = remember { HashMap<Long, Float>() }
+    val headers = remember { HashMap<String, TextLayoutResult>() }
+    val charts = remember { HashMap<UInt, ImageBitmap>() }
+    val cacheKey = remember { longArrayOf(-1, -1) }
     @Suppress("UNUSED_VARIABLE") val rev = state.revision // redraw on every change
 
     val unit = density.density * state.zoom // px per sheet unit
@@ -182,13 +206,63 @@ fun SheetGrid(
                 )
             }
             .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    if (zoom != 1f) state.zoomTo(state.zoom * zoom)
-                    state.scrollBy(-pan.x / unit, -pan.y / unit)
+                // One finger pans (and flings on release), two fingers pinch-zoom.
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    fling?.cancel()
+                    val tracker = VelocityTracker()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    var pinched = false
+                    var moved = 0f
+                    val slop = viewConfiguration.touchSlop
+                    val holdMs = viewConfiguration.longPressTimeoutMillis
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        if (ev.changes.any { it.isConsumed }) break
+                        // Held still past the long-press time: leave the gesture to range selection.
+                        if (moved < slop && ev.changes.first().uptimeMillis - down.uptimeMillis > holdMs) { pinched = true; break }
+                        val pressed = ev.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        val z = ev.calculateZoom()
+                        val pan = ev.calculatePan()
+                        if (pressed.size > 1) pinched = true
+                        if (z != 1f && pressed.size > 1) state.zoomTo(state.zoom * z)
+                        moved += pan.getDistance()
+                        if (moved < slop && pressed.size == 1) continue
+                        if (pan != Offset.Zero) {
+                            val u = density.density * state.zoom
+                            state.scrollBy(-pan.x / u, -pan.y / u)
+                        }
+                        ev.changes.firstOrNull()?.let { tracker.addPosition(it.uptimeMillis, it.position) }
+                        if (pan.getDistance() > 0.5f) ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                    }
+                    if (!pinched) {
+                        val v = tracker.calculateVelocity()
+                        if (abs(v.x) + abs(v.y) > 300f) {
+                            fling = scope.launch {
+                                val u = density.density * state.zoom
+                                var lastX = 0f; var lastY = 0f
+                                AnimationState(initialValue = Offset.Zero, typeConverter = Offset.VectorConverter, initialVelocity = Offset(v.x, v.y))
+                                    .animateDecay(exponentialDecay(frictionMultiplier = 1.2f)) {
+                                        state.scrollBy(-(value.x - lastX) / u, -(value.y - lastY) / u)
+                                        lastX = value.x; lastY = value.y
+                                    }
+                            }
+                        }
+                    }
                 }
             }
     ) {
         Canvas(Modifier.fillMaxSize()) {
+            val zBits = state.zoom.toRawBits().toLong()
+            if (cacheKey[0] != state.revision.toLong() || cacheKey[1] != zBits) {
+                layouts.clear(); widths.clear(); charts.clear()
+                cacheKey[0] = state.revision.toLong(); cacheKey[1] = zBits
+            }
+            fun layoutOf(cv: CellView, maxW: Int): TextLayoutResult =
+                layouts.getOrPut(key(cv.row.toInt(), cv.col.toInt()) xor (maxW.toLong() shl 42)) { layoutCell(measurer, cv, state.zoom, maxW) }
+            fun widthOf(cv: CellView): Float = widths.getOrPut(key(cv.row.toInt(), cv.col.toInt())) { layoutOf(cv, Constraints.Infinity).size.width + 6f * unit }
+            fun header(t: String): TextLayoutResult = headers.getOrPut(t) { measurer.measure(t, TextStyle(fontSize = 12.sp, color = Color(0xFF475569))) }
             val w = size.width; val h = size.height
             val c0 = state.colAt(state.scrollX); val r0 = state.rowAt(state.scrollY)
             val c1 = state.colAt(state.scrollX + (w - headW) / unit)
@@ -228,13 +302,13 @@ fun SheetGrid(
                     var leftC = left0
                     // Unwrapped text runs over empty neighbours, as in Excel.
                     if (!cv.wrap && cv.colSpan == 1u) {
-                        if (cv.align != "r") while (right <= c1 + 20 && !filled.contains(key(r, right)) && measureWidth(measurer, cv, state.zoom, unit) > sx(right) - sx(c)) right++
-                        if (cv.align != "l") while (leftC > 0 && !filled.contains(key(r, leftC - 1)) && measureWidth(measurer, cv, state.zoom, unit) > sx(right) - sx(leftC)) leftC--
+                        if (cv.align != "r") while (right <= c1 + 20 && !filled.contains(key(r, right)) && widthOf(cv) > sx(right) - sx(c)) right++
+                        if (cv.align != "l") while (leftC > 0 && !filled.contains(key(r, leftC - 1)) && widthOf(cv) > sx(right) - sx(leftC)) leftC--
                     }
                     val x0 = sx(leftC); val x1 = sx(right)
                     val y0 = sy(r); val y1 = sy(r + cv.rowSpan.toInt())
                     val pad = 3f * unit
-                    val layout = layoutCell(measurer, cv, state.zoom, if (cv.wrap) (sx(c + cv.colSpan.toInt()) - sx(c) - 2 * pad).toInt().coerceAtLeast(1) else Constraints.Infinity)
+                    val layout = layoutOf(cv, if (cv.wrap) (sx(c + cv.colSpan.toInt()) - sx(c) - 2 * pad).toInt().coerceAtLeast(1) else Constraints.Infinity)
                     val tw = layout.size.width.toFloat(); val th = layout.size.height.toFloat()
                     drawDataBar(cv, sx(c), y0, sx(c + cv.colSpan.toInt()), y1)
                     val iconW = drawCfIcon(cv, sx(c), y0, y1)
@@ -270,7 +344,18 @@ fun SheetGrid(
                     val ow = o.width * unit; val oh = o.height * unit
                     if (ox > w || oy > h || ox + ow < headW || oy + oh < headH) continue
                     if (o.kind == "image") state.image(o.index)?.let { drawPicture(it, ox, oy, ow, oh) }
-                    else drawChart(state.chartOps(o.index), ox, oy, ow, oh, unit * 96f / 72f, measurer)
+                    else {
+                        // Drawn once into a picture at this zoom, then only copied while scrolling.
+                        val bw = ow.roundToInt().coerceIn(1, 4096); val bh = oh.roundToInt().coerceIn(1, 4096)
+                        val pic = charts.getOrPut(o.index) {
+                            val bmp = ImageBitmap(bw, bh)
+                            CanvasDrawScope().draw(this, layoutDirection, androidx.compose.ui.graphics.Canvas(bmp), Size(bw.toFloat(), bh.toFloat())) {
+                                drawChart(state.chartOps(o.index), 0f, 0f, bw.toFloat(), bh.toFloat(), unit * 96f / 72f, measurer)
+                            }
+                            bmp
+                        }
+                        drawPicture(pic, ox, oy, ow, oh)
+                    }
                 }
                 // Selection.
                 val sx0 = sx(sel.startCol.toInt()); val sx1 = sx(sel.endCol.toInt() + 1)
@@ -286,7 +371,7 @@ fun SheetGrid(
                     val x0 = sx(c); val x1 = sx(c + 1)
                     if (c in sel.startCol.toInt()..sel.endCol.toInt()) drawRect(HeaderSel, Offset(x0, 0f), Size(x1 - x0, headH))
                     drawLine(GridLine, Offset(x1, 0f), Offset(x1, headH))
-                    val t = measurer.measure(columnName(c.toUInt()), TextStyle(fontSize = 12.sp, color = Color(0xFF475569)))
+                    val t = header(columnName(c.toUInt()))
                     drawText(t, topLeft = Offset((x0 + x1 - t.size.width) / 2, (headH - t.size.height) / 2))
                 }
             }
@@ -298,7 +383,7 @@ fun SheetGrid(
                     if (y1 - y0 < 1f) continue
                     if (r in sel.startRow.toInt()..sel.endRow.toInt()) drawRect(HeaderSel, Offset(0f, y0), Size(headW, y1 - y0))
                     drawLine(GridLine, Offset(0f, y1), Offset(headW, y1))
-                    val t = measurer.measure((r + 1).toString(), TextStyle(fontSize = 12.sp, color = Color(0xFF475569)))
+                    val t = header((r + 1).toString())
                     drawText(t, topLeft = Offset((headW - t.size.width) / 2, (y0 + y1 - t.size.height) / 2))
                 }
             }

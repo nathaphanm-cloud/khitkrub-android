@@ -1,6 +1,6 @@
 # คิดครับ สำหรับ Android (KhitKrub for Android)
 
-แอปตารางคำนวณภาษาไทยสำหรับ **Android 11 ขึ้นไป** (`minSdk = 30`, `targetSdk = 35`, เวอร์ชันปัจจุบัน `0.20.0-android.2`) เปิด แก้ไข และบันทึกไฟล์ `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv` / `.tsv` พัฒนาต่อยอดจากซอร์สโค้ดและเอนจินตารางคำนวณของ **คุณชานนท์ สาระสุข (@chanonss)** ในโครงการต้นทาง [chanonss/kruboffice-desktop](https://github.com/chanonss/kruboffice-desktop) (`sources/khitkrub` v0.20.0) ด้วยสถาปัตยกรรมเดียวกับ [เขียนครับ สำหรับ Android](https://github.com/nathaphanm-cloud/khiankrub-android): **Native Kotlin + Jetpack Compose + Rust Engine ผ่าน UniFFI**
+แอปตารางคำนวณภาษาไทยสำหรับ **Android 11 ขึ้นไป** (`minSdk = 30`, `targetSdk = 35`, เวอร์ชันปัจจุบัน `0.20.0-android.3`) เปิด แก้ไข และบันทึกไฟล์ `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv` / `.tsv` พัฒนาต่อยอดจากซอร์สโค้ดและเอนจินตารางคำนวณของ **คุณชานนท์ สาระสุข (@chanonss)** ในโครงการต้นทาง [chanonss/kruboffice-desktop](https://github.com/chanonss/kruboffice-desktop) (`sources/khitkrub` v0.20.0) ด้วยสถาปัตยกรรมเดียวกับ [เขียนครับ สำหรับ Android](https://github.com/nathaphanm-cloud/khiankrub-android): **Native Kotlin + Jetpack Compose + Rust Engine ผ่าน UniFFI**
 
 <p align="center"><img src="docs/images/khitkrub-android-tablet.png" alt="คิดครับบนแท็บเล็ต Android: ตารางยอดขายร้านกาแฟพร้อมแถบข้อมูล สเกลสี เส้นขอบ และแผนภูมิแท่ง" width="90%"></p>
 
@@ -8,15 +8,15 @@
 
 ## ดาวน์โหลดไฟล์ติดตั้ง APK
 
-เผยแพร่ชุดล่าสุดที่ **[Release v0.20.0-android.2](https://github.com/nathaphanm-cloud/khitkrub-android/releases/tag/v0.20.0-android.2)** · อ่านประวัติการเปลี่ยนแปลงใน **[CHANGELOG.md](CHANGELOG.md)**
+เผยแพร่ชุดล่าสุดที่ **[Release v0.20.0-android.3](https://github.com/nathaphanm-cloud/khitkrub-android/releases/tag/v0.20.0-android.3)** · อ่านประวัติการเปลี่ยนแปลงใน **[CHANGELOG.md](CHANGELOG.md)**
 
 | ไฟล์ APK | เหมาะสำหรับเครื่อง | ขนาด | ดาวน์โหลด |
 | :--- | :--- | ---: | :--- |
-| **`KhitKrub-0.20.0-android.2-arm64-v8a.apk`** | **มือถือ / แท็บเล็ต Android 11+ ทั่วไป (แนะนำ)** | ~64 MB | **[ดาวน์โหลด APK (arm64-v8a)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.2/KhitKrub-0.20.0-android.2-arm64-v8a.apk)** |
-| `KhitKrub-0.20.0-android.2-armeabi-v7a.apk` | เครื่อง ARM 32-bit รุ่นเก่า | ~58 MB | [ดาวน์โหลด APK (armeabi-v7a)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.2/KhitKrub-0.20.0-android.2-armeabi-v7a.apk) |
-| `KhitKrub-0.20.0-android.2-x86_64.apk` | Emulator / แท็บเล็ต x86_64 | ~67 MB | [ดาวน์โหลด APK (x86_64)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.2/KhitKrub-0.20.0-android.2-x86_64.apk) |
-| `KhitKrub-0.20.0-android.2-universal.apk` | รวมทุกสถาปัตยกรรม | ~108 MB | [ดาวน์โหลด APK (Universal)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.2/KhitKrub-0.20.0-android.2-universal.apk) |
-| `SHA256SUMS.txt` | ไฟล์ตรวจสอบความถูกต้อง (SHA-256) | — | [ดาวน์โหลด SHA256SUMS.txt](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.2/SHA256SUMS.txt) |
+| **`KhitKrub-0.20.0-android.3-arm64-v8a.apk`** | **มือถือ / แท็บเล็ต Android 11+ ทั่วไป (แนะนำ)** | ~64 MB | **[ดาวน์โหลด APK (arm64-v8a)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.3/KhitKrub-0.20.0-android.3-arm64-v8a.apk)** |
+| `KhitKrub-0.20.0-android.3-armeabi-v7a.apk` | เครื่อง ARM 32-bit รุ่นเก่า | ~58 MB | [ดาวน์โหลด APK (armeabi-v7a)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.3/KhitKrub-0.20.0-android.3-armeabi-v7a.apk) |
+| `KhitKrub-0.20.0-android.3-x86_64.apk` | Emulator / แท็บเล็ต x86_64 | ~67 MB | [ดาวน์โหลด APK (x86_64)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.3/KhitKrub-0.20.0-android.3-x86_64.apk) |
+| `KhitKrub-0.20.0-android.3-universal.apk` | รวมทุกสถาปัตยกรรม | ~108 MB | [ดาวน์โหลด APK (Universal)](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.3/KhitKrub-0.20.0-android.3-universal.apk) |
+| `SHA256SUMS.txt` | ไฟล์ตรวจสอบความถูกต้อง (SHA-256) | — | [ดาวน์โหลด SHA256SUMS.txt](https://github.com/nathaphanm-cloud/khitkrub-android/releases/download/v0.20.0-android.3/SHA256SUMS.txt) |
 
 > **การลงนาม APK:** ลงนามด้วย release keystore ของโครงการ (RSA 4096, APK Signature Scheme v1/v2/v3) ชื่อผู้ลงนาม `CN=KhitKrub Android` · SHA-256 ของใบรับรอง `eb9f3b9a88b8c7cd93de563e92f45e5a13f0e5ff95955bb5cc26682cf5a48981` ใช้คีย์เดียวกันทุกรุ่น จึงติดตั้งรุ่นใหม่ทับรุ่นเดิมได้โดยข้อมูลไม่หาย
 > **ทำไมไฟล์ `.apk` อยู่นอกรายการโฟลเดอร์:** GitHub จำกัดขนาดไฟล์ใน Git ไม่เกิน 100 MB จึงเก็บไฟล์ `.apk` ไว้ใน **GitHub Releases** แทน
