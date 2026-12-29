@@ -1,6 +1,6 @@
 # คิดครับ สำหรับ Android (KhitKrub for Android)
 
-แอปตารางคำนวณภาษาไทยสำหรับ **Android 11 ขึ้นไป** (`minSdk = 30`, `targetSdk = 35`, เวอร์ชันปัจจุบัน `0.20.0-android.3`) เปิด แก้ไข และบันทึกไฟล์ `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv` / `.tsv` พัฒนาต่อยอดจากซอร์สโค้ดและเอนจินตารางคำนวณของ **คุณชานนท์ สาระสุข (@chanonss)** ในโครงการต้นทาง [chanonss/kruboffice-desktop](https://github.com/chanonss/kruboffice-desktop) (`sources/khitkrub` v0.20.0) ด้วยสถาปัตยกรรมเดียวกับ [เขียนครับ สำหรับ Android](https://github.com/nathaphanm-cloud/khiankrub-android): **Native Kotlin + Jetpack Compose + Rust Engine ผ่าน UniFFI**
+แอปตารางคำนวณภาษาไทยสำหรับ **Android 11 ขึ้นไป** (`minSdk = 30`, `targetSdk = 35`, เวอร์ชันปัจจุบัน `0.20.0-android.3`) เปิด แก้ไข และบันทึกไฟล์ `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv` / `.tsv` พัฒนาต่อยอดจากซอร์สโค้ดและเอนจินตารางคำนวณของ **ผศ.ชานนท์ สาระสุข (@chanonss)** ในโครงการต้นทาง [chanonss/kruboffice-desktop](https://github.com/chanonss/kruboffice-desktop) (`sources/khitkrub` v0.20.0) ด้วยสถาปัตยกรรมเดียวกับ [เขียนครับ สำหรับ Android](https://github.com/nathaphanm-cloud/khiankrub-android): **Native Kotlin + Jetpack Compose + Rust Engine ผ่าน UniFFI**
 
 <p align="center"><img src="docs/images/khitkrub-android-tablet.png" alt="คิดครับบนแท็บเล็ต Android: ตารางยอดขายร้านกาแฟพร้อมแถบข้อมูล สเกลสี เส้นขอบ และแผนภูมิแท่ง" width="90%"></p>
 
