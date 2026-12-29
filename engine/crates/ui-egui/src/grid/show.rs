@@ -1,0 +1,1442 @@
+use super::Trace;
+use super::cursor::update_cursor;
+use super::editor::{in_cell_editor, list_picker, validation_arrow};
+use super::geo::Geo;
+use super::interact::{interact, paint_freeze_handles};
+use super::menus::{context_menu, error_check_tag, fill_menu, fill_options_tag, filter_menu, header_menu, object_menu};
+use super::quadrant::{QuadrantPaint, mirror_painted, paint_quadrant};
+use super::selection::{SelectionPaintInput, paint_selection};
+use super::tables::{TableHeading, paint_filter_button, table_headings};
+use super::{
+    Align2, Arc, CfCache, Color32, DISPLAY_SCALE, Drag, MAX_COLS, MAX_ROWS, Painter, PaneQuad, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke,
+    StrokeKind, Tokens, WHEEL_ZOOM_IDLE, WheelZoom, Workbook, col_to_letters, heading_font_size, json, pos2, theme, vec2, wheel_zoom_step,
+    zoom_glide_step,
+};
+#[cfg(test)]
+use super::{CellRef, Pos2};
+
+/// The line positions and outlines of sheet `si`: the ones built for it before while it is the
+/// same sheet, else built now and kept (see `GridState::lines`).
+fn sheet_lines(app: &mut SheetApp, wb: &Workbook, si: usize) -> Option<super::geo::SheetLines> {
+    let sheet = wb.sheets.get(si)?;
+    if let Some((built_from, lines)) = &app.grid.lines
+        && is_sheet(built_from, wb, si)
+    {
+        return Some(lines.clone());
+    }
+    let lines = super::geo::SheetLines::of(sheet);
+    app.grid.lines = Some((Arc::downgrade(sheet), lines.clone()));
+    Some(lines)
+}
+
+/// Whether `built_from` still is sheet `si` of `wb`, unchanged (see `GridState::lines`).
+fn is_sheet(built_from: &std::sync::Weak<Sheet>, wb: &Workbook, si: usize) -> bool {
+    wb.sheets.get(si).is_some_and(|s| built_from.upgrade().is_some_and(|b| Arc::ptr_eq(&b, s)))
+}
+
+/// The conditional formatting cache kept for sheet `si` while it is unchanged, else a new one.
+fn kept_cf(app: &mut SheetApp, wb: &Workbook, si: usize) -> CfCache {
+    match app.grid.cf.take() {
+        Some((built_from, cf)) if is_sheet(&built_from, wb, si) => cf,
+        _ => CfCache::new(),
+    }
+}
+
+pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let available = ui.available_rect_before_wrap();
+    // A right-to-left sheet has its vertical scrollbar on the left.
+    let rtl = app.session.active().and_then(|d| d.wb.active()).is_some_and(|s| s.right_to_left);
+    let bar = vertical_bar_width(app, available);
+    // macOS overlay scrollbar: let the grid span edge-to-edge without reserving a blank gutter.
+    let resp = ui.allocate_rect(available, crate::dialogs::grid_sense(app));
+    // The cells run on under the side panel to the window's edge. On a right-to-left sheet the row
+    // headings stand on that side, so the grid ends at the panel, and the columns scrolled past
+    // show on under it.
+    let cover = app.sides.right;
+    let rect =
+        if rtl { Rect::from_min_max(available.min, pos2((available.right() - cover).max(available.left()), available.bottom())) } else { available };
+    let panel = krub_glass::pane_rect(ui.ctx(), crate::floating::PANEL);
+    app.grid.rect = Some(rect);
+    let Some(d) = app.session.active() else { return };
+    let wb: Arc<Workbook> = d.wb.clone();
+    let si = wb.active_sheet();
+    let Some(sh) = wb.sheet(si) else { return };
+    let sel = d.selection.clone();
+    let place = (d.uid, si);
+    let mut view = app.view();
+    // Page Layout view: pages on a desk, rulers above and left of the headings.
+    let paper = sh.view == gridcraft_engine::model::SheetViewMode::PageLayout;
+    let ruler = if paper && !app.session.hide_ruler { crate::paper_view::RULER } else { 0.0 };
+    // Right-to-left sheets carry the vertical ruler on the right, beside the row headings.
+    let grid_rect = if rtl {
+        Rect::from_min_max(pos2(rect.left(), (rect.top() + ruler).min(rect.bottom())), pos2((rect.right() - ruler).max(rect.left()), rect.bottom()))
+    } else {
+        Rect::from_min_max(pos2((rect.left() + ruler).min(rect.right()), (rect.top() + ruler).min(rect.bottom())), rect.max)
+    };
+    let Some(lines) = sheet_lines(app, &wb, si) else { return };
+    let under_top = app.grid.under_top;
+    let floats = |mut g: Geo| {
+        g.before.x = if rtl && cover > 0.0 { (available.right() - g.rect.right()).max(0.0) } else { 0.0 };
+        g.before.y = under_top.map_or(0.0, |top| (g.rect.top() - top).max(0.0));
+        g.cover = if rtl { 0.0 } else { cover };
+        g.panel = panel.map(|r| g.mirror_rect(r));
+        g
+    };
+    let make_geo = |app: &mut SheetApp, scroll: egui::Vec2| -> Geo {
+        if paper {
+            let probe = Geo::with_lines(sh, grid_rect, scroll, &lines);
+            if let Some(g) = crate::paper_view::grid_for(app, &wb, si, sh, probe.cells.size(), scroll) {
+                let g = crate::paper_view::with_dragged_margin(app, &wb, si, g);
+                return floats(Geo::paged_with_lines(sh, grid_rect, scroll, g, &lines));
+            }
+        }
+        floats(Geo::with_lines(sh, rect, scroll, &lines))
+    };
+    // Scrolling.
+    let (scroll_delta, zoom_delta, modifiers, now) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.time));
+    if (resp.hovered() || resp.contains_pointer()) && !crate::text_box::contains_pointer(app, ui.ctx()) {
+        if zoom_delta != 1.0 {
+            // egui's zoom factor is e^(speed × points); one notch is `line_scroll_speed` points.
+            let notch = ui.ctx().options(|o| o.input_options.scroll_zoom_speed * o.input_options.line_scroll_speed);
+            let turned = zoom_delta.ln() / notch;
+            let mut zooming = WheelZoom::at(app, place, sh.zoom, now);
+            if now - zooming.time > WHEEL_ZOOM_IDLE {
+                zooming.notches = 0.0;
+            }
+            if turned.is_finite() {
+                zooming.notches = (zooming.notches + turned).clamp(-32.0, 32.0);
+            }
+            zooming.time = now;
+            // A notch steps once 60% of it has turned, and the rest of it brings `notches` back to
+            // about 0. (Past half, so what's left after a step can't step back.) Steps count from
+            // where a glide is going, not from where it has got to.
+            let from = zooming.glide.map_or(sh.zoom, |(to, _)| to);
+            let mut z = from;
+            while zooming.notches >= 0.6 {
+                z = wheel_zoom_step(z, true);
+                zooming.notches -= 1.0;
+            }
+            while zooming.notches <= -0.6 {
+                z = wheel_zoom_step(z, false);
+                zooming.notches += 1.0;
+            }
+            if z != from {
+                zooming.glide = Some((z, sh.zoom));
+            }
+            app.grid.wheel_zoom = Some(zooming);
+        } else if scroll_delta != egui::Vec2::ZERO {
+            let z = if paper { make_geo(app, view.scroll).z } else { sh.zoom as f32 / 100.0 * DISPLAY_SCALE };
+            let mut d = scroll_delta;
+            // A horizontal swipe moves the content the way the fingers go, which is towards
+            // higher columns on a mirrored sheet.
+            if sh.right_to_left {
+                d.x = -d.x;
+            }
+            if modifiers.shift && d.x == 0.0 {
+                d = vec2(d.y, 0.0);
+            }
+            view.scroll -= d / z;
+        }
+    }
+    // A one-finger touch drag pans the sheet, the content following the finger; it doesn't select.
+    // (Two fingers pinch-zoom through `zoom_delta` above.)
+    if resp.drag_started() && ui.input(|i| i.any_touches()) {
+        app.grid.touch_pan = true;
+    }
+    if app.grid.touch_pan && resp.dragged() && ui.input(|i| i.multi_touch().is_none()) {
+        let z = if paper { make_geo(app, view.scroll).z } else { sh.zoom as f32 / 100.0 * DISPLAY_SCALE };
+        let mut d = resp.drag_delta();
+        if sh.right_to_left {
+            d.x = -d.x;
+        }
+        view.scroll -= d / z;
+    }
+    update_zoom_glide(app, ui, place, sh.zoom, now);
+    view.scroll = view.scroll.max(egui::Vec2::ZERO);
+    let ends = scroll_ends(&make_geo(app, view.scroll), &lines);
+    view.scroll = view.scroll.min(ends);
+    let mut geo = make_geo(app, view.scroll);
+    // Keep the active cell (or the moving end of an extension) visible after keyboard moves.
+    ActiveCellVisibility { app, wb: &wb, si, sh, selection: &sel, paper, make_geo: &make_geo }.update(&mut view, &mut geo);
+    // Snap scrolling to whole rows/columns at rest like Excel? Keep smooth (better on trackpads).
+    if let Some(v) = app.view_mut() {
+        *v = view;
+    }
+    app.grid.cells_rect = Some(geo.mirror_rect(geo.clear()));
+    // The selection outline glides to a new selection. It stays on its cells when Animations is
+    // off, when egui's animations are (the headless harness), and while a screenshot is on its way.
+    // A mouse button held down (a click or a drag selecting cells) moves it at once, as in Excel:
+    // a gliding outline trails the pointer and reads as lag.
+    let outline = selection_outline(app, ui, &geo, sh, &sel, place, now);
+    app.grid.geo = Some(geo.clone());
+    let whole = Rect::from_min_max(pos2(available.left(), under_top.unwrap_or(available.top()).min(available.top())), available.max);
+    let mut painter = ui.painter().clone();
+    painter.set_clip_rect(whole);
+    painter.rect_filled(whole, 0.0, t.grid_bg);
+    // Everything up to the headers is painted in logical (left-to-right) coordinates.
+    let mirror_from = painter.add(egui::Shape::Noop);
+    painter.set_clip_rect(geo.mirror_rect(whole));
+    // A rule over a whole column scans it for its statistics: done once per change of the sheet,
+    // not every frame.
+    let cf_sheet = wb.sheets.get(si).map(Arc::downgrade);
+    let mut cf = kept_cf(app, &wb, si);
+    let quads = if geo.paper.is_some() {
+        crate::paper_view::paint_pages(
+            crate::paper_view::PagePaintInput {
+                app,
+                painter: &painter,
+                geo: &geo,
+                workbook: &wb,
+                sheet_index: si,
+                sheet: sh,
+                selection: &sel,
+                outline,
+                tokens: &t,
+            },
+            &mut cf,
+        )
+    } else {
+        paint_panes(
+            PanesInput { app, painter: &painter, geo: &geo, workbook: &wb, sheet_index: si, sheet: sh, selection: &sel, outline, tokens: &t },
+            &mut cf,
+        )
+    };
+    app.grid.cf = cf_sheet.map(|s| (s, cf));
+    // Objects above cells. A hidden object can't stay selected: Delete or the Format pane would act
+    // on something the user can't see.
+    if crate::chartview::objects_hidden(&wb) {
+        app.selected_object = None;
+    }
+    let objects = crate::chartview::paint_objects(app, &painter.with_clip_rect(geo.painted()), &geo, &wb, si, sh);
+    paint_overlays(OverlayInput {
+        app,
+        ui,
+        painter: &painter.with_clip_rect(geo.cells),
+        geo: &geo,
+        workbook: &wb,
+        sheet_index: si,
+        sheet: sh,
+        selection: &sel,
+    });
+    paint_print_marks(app, &painter.with_clip_rect(geo.cells), &geo, sh);
+    if geo.paper.is_some() {
+        crate::paper_view::paint_headers_footers(app, ui, &painter, &geo, &wb, sh);
+    }
+    // Headers.
+    if sh.show_headings {
+        paint_before_headers(&painter, &geo, &t);
+        let headings = table_headings(&geo, sh, sel.active);
+        paint_headers(&painter, &geo, sh, &sel, &t, &quads, &headings);
+        paint_freeze_handles(&painter, &geo, sh, &app.grid.drag, &t);
+    }
+    crate::outline::paint(&painter, &geo, sh, &t);
+    if geo.rtl {
+        let mirror_to = painter.add(egui::Shape::Noop);
+        mirror_painted(ui.ctx(), painter.layer_id(), mirror_from.0..mirror_to.0, &geo, &objects);
+    }
+    painter.set_clip_rect(whole);
+    if geo.paper.is_some() {
+        crate::paper_view::paint_rulers(app, &painter, rect, &geo, &t);
+    }
+    show_grid_interactions(app, ui, &resp, &geo, sh, &wb);
+    let track_x = if rtl { (available.left(), available.left() + bar) } else { (available.right() - cover - bar, available.right() - cover) };
+    vertical_scrollbar(app, ui, sh, &geo, track_x, ends.y, &t);
+    if wb.view.show_horizontal_scroll {
+        let clear = Rect::from_min_max(available.min, pos2((available.right() - cover).max(available.left()), available.bottom()));
+        floating_horizontal_scrollbar(app, ui, clear, &geo, &t);
+    }
+    update_clipboard_repaint(app, ui, now);
+}
+
+/// How far the sheet scrolls at most, right and down.
+fn scroll_ends(geo: &Geo, lines: &super::geo::SheetLines) -> egui::Vec2 {
+    let Some(pages) = &geo.paper else {
+        return vec2(lines.ci.start(MAX_COLS - 20) as f32, lines.ri.start(MAX_ROWS - 40) as f32).max(geo.last_scroll());
+    };
+    // Page layout units run past sheet units (margins and gaps); the end is known once the pages
+    // reach the last row / column.
+    let (right, bottom) = pages.extent();
+    vec2(
+        if pages.cols_complete { (right as f32 - geo.clear().width() / geo.z).max(0.0) } else { 1.0e9 },
+        if pages.rows_complete { (bottom as f32 - geo.cells.height() / geo.z).max(0.0) } else { 1.0e9 },
+    )
+}
+
+/// The horizontal scroll bar on the grid's bottom edge, clear of the headings and of the vertical bar.
+fn floating_horizontal_scrollbar(app: &mut SheetApp, ui: &mut egui::Ui, available: Rect, geo: &Geo, t: &Tokens) {
+    let left = if geo.rtl { available.left() + 16.0 } else { geo.cells.left() + 4.0 };
+    let right = if geo.rtl { geo.cells.right() - 4.0 } else { available.right() - 16.0 };
+    if right > left + 24.0 {
+        let track = Rect::from_min_max(pos2(left, available.bottom() - 14.0), pos2(right, available.bottom()));
+        horizontal_scrollbar(app, ui, track, t);
+    }
+}
+
+/// The vertical scroll bar's width: none when the workbook hides it (File › Options ›
+/// Display options for this workbook), and the grid takes its room.
+fn vertical_bar_width(app: &SheetApp, available: Rect) -> f32 {
+    if app.session.active().is_none_or(|d| d.wb.view.show_vertical_scroll) { 14.0_f32.min(available.width()) } else { 0.0 }
+}
+
+fn update_clipboard_repaint(app: &mut SheetApp, ui: &egui::Ui, now: f64) {
+    if app.session.clipboard.is_some() {
+        // By the clock, not per frame: a gliding outline repaints more often than the ants step.
+        app.grid.marching_phase = crate::selection_glide::ants_phase(now);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    }
+}
+
+struct ActiveCellVisibility<'a, F> {
+    app: &'a mut SheetApp,
+    wb: &'a Workbook,
+    si: usize,
+    sh: &'a Sheet,
+    selection: &'a gridcraft_engine::Selection,
+    paper: bool,
+    make_geo: &'a F,
+}
+
+fn selection_outline(
+    app: &mut SheetApp,
+    ui: &egui::Ui,
+    geo: &Geo,
+    sh: &Sheet,
+    sel: &gridcraft_engine::Selection,
+    place: (u64, usize),
+    now: f64,
+) -> Rect {
+    let pointer_selecting = ui.input(|i| i.pointer.any_down());
+    let outline = app.grid.glide.frame(crate::selection_glide::Frame {
+        place,
+        range: sel.current(),
+        target: geo.range_rect(sh, sel.current()),
+        view: geo.cells,
+        now,
+        frame_nr: ui.ctx().cumulative_frame_nr(),
+        animate: app.animations_on() && ui.ctx().global_style().animation_time > 0.0 && !app.shots.in_flight() && !pointer_selecting,
+    });
+    if app.grid.glide.is_gliding() {
+        ui.ctx().request_repaint();
+    }
+    outline
+}
+
+impl<F: Fn(&mut SheetApp, egui::Vec2) -> Geo> ActiveCellVisibility<'_, F> {
+    fn update(&mut self, view: &mut crate::SheetView, geo: &mut Geo) {
+        if !self.app.grid.ensure_visible {
+            return;
+        }
+        let app = &mut *self.app;
+        let wb = self.wb;
+        let si = self.si;
+        let sh = self.sh;
+        let sel = self.selection;
+        let paper = self.paper;
+
+        app.grid.ensure_visible = false;
+        let moving = std::mem::take(&mut app.grid.reveal_moving_end);
+        let cell = if moving { sel.moving_end() } else { sel.active };
+        let from = app.grid.reveal_from.take();
+        let target = app.editor.as_ref().and_then(|e| e.point_cell).unwrap_or(cell);
+        // A whole column's moving end sits on the sheet's last row (a whole row's on its last
+        // column): when an extension moves it only across, the view keeps its place the other way.
+        // An extension that reaches the last row itself (Ctrl+Shift+Down past the data) still
+        // follows it.
+        let extended = (moving && target == cell).then(|| sel.current());
+        let before = view.scroll;
+        if paper {
+            crate::paper_view::ensure_covers(app, wb, si, target);
+            *geo = (self.make_geo)(app, view.scroll);
+        }
+        // Twice: rows with longer numbers widen the headings, which moves the cells aside.
+        for _ in 0..2 {
+            let cr = geo.cell_rect(sh, target);
+            // Beside the side panel, where it will be once it stops sliding.
+            let clear = Geo { cover: if geo.rtl { 0.0 } else { app.sides.right_to }, ..geo.clone() }.clear();
+            let area = Rect::from_min_max(pos2(geo.cells.left() + geo.frozen_w, geo.cells.top() + geo.frozen_h), clear.max);
+            if target.row >= geo.fr {
+                if cr.top() < area.top() {
+                    view.scroll.y -= (area.top() - cr.top()) / geo.z;
+                } else if cr.bottom() > area.bottom() - 2.0 {
+                    view.scroll.y += (cr.bottom() - area.bottom() + 2.0) / geo.z;
+                }
+            } else if from.is_some_and(|f| f.row >= geo.fr) {
+                // A move from the scrolled rows into the frozen ones (Page Up or Ctrl+Up onto a frozen
+                // row 1) brings the scrolled rows back to their top; the rows it passed over would
+                // otherwise stay out of sight.
+                view.scroll.y = 0.0;
+            }
+            if target.col >= geo.fc {
+                if cr.left() < area.left() {
+                    view.scroll.x -= (area.left() - cr.left()) / geo.z;
+                } else if cr.right() > area.right() - 2.0 {
+                    view.scroll.x += (cr.right() - area.right() + 2.0).min(cr.left() - area.left()) / geo.z;
+                }
+            } else if from.is_some_and(|f| f.col >= geo.fc) {
+                view.scroll.x = 0.0;
+            }
+            view.scroll = view.scroll.max(egui::Vec2::ZERO);
+            *geo = (self.make_geo)(app, view.scroll);
+        }
+        if extended.is_some_and(|r| r.is_full_cols()) && from.is_some_and(|f| f.row == cell.row) {
+            view.scroll.y = before.y;
+        }
+        if extended.is_some_and(|r| r.is_full_rows()) && from.is_some_and(|f| f.col == cell.col) {
+            view.scroll.x = before.x;
+        }
+        view.scroll = view.scroll.max(egui::Vec2::ZERO);
+        *geo = (self.make_geo)(app, view.scroll);
+    }
+}
+
+fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook) {
+    let previous_popups = (app.grid.filter_menu, app.grid.list_picker, app.grid.header_menu, app.grid.fill_menu);
+    // A pan the grid never saw end (it was hidden mid-drag) must not swallow the next press.
+    if app.grid.touch_pan && !resp.dragged() && !resp.drag_stopped() {
+        app.grid.touch_pan = false;
+    }
+    if app.grid.touch_pan {
+        // Skip the frames of a touch pan, its release included.
+        if !resp.dragged() {
+            app.grid.touch_pan = false;
+        }
+    } else {
+        crate::paper_view::interact(app, ui, resp, geo, sh, wb);
+        interact(app, ui, resp, geo, sh, wb);
+    }
+    update_cursor(app, ui, resp, geo, sh);
+    crate::text_box::show(app, ui, geo, sh);
+    if app.editor.as_ref().is_some_and(|e| !e.from_formula_bar) {
+        in_cell_editor(app, ui, geo, sh, wb);
+    }
+    filter_menu(app, ui, geo, previous_popups.0 == app.grid.filter_menu);
+    list_picker(app, ui, geo, previous_popups.1 == app.grid.list_picker);
+    header_menu(app, ui, previous_popups.2 == app.grid.header_menu);
+    context_menu(app, ui);
+    fill_menu(app, ui, previous_popups.3 == app.grid.fill_menu);
+    fill_options_tag(app, ui, geo, sh);
+    object_menu(app, ui);
+    error_check_tag(app, ui, geo, sh);
+}
+
+fn update_zoom_glide(app: &mut SheetApp, ui: &egui::Ui, place: (u64, usize), zoom: u16, now: f64) {
+    let mut zooming = WheelZoom::at(app, place, zoom, now);
+    if let Some((to, shown)) = zooming.glide {
+        let glides = app.animations_on() && ui.ctx().global_style().animation_time > 0.0 && !app.shots.in_flight();
+        let share = egui::emath::exponential_smooth_factor(0.9, 0.1, ui.input(|i| i.stable_dt).min(0.1));
+        let z = if glides { zoom_glide_step(shown, to, share) } else { to };
+        let from = Trace::key(app);
+        let _ = app.session.run("view.zoom", json!({"percent": z}));
+        Trace::keep_through_zoom(app, from);
+        zooming.glide = (z != to).then_some((to, z));
+        ui.ctx().request_repaint();
+    }
+    if app.grid.wheel_zoom.is_some_and(|w| w.glide.is_some()) {
+        app.grid.wheel_zoom = Some(zooming);
+    }
+}
+
+/// Normal view: up to four panes (frozen rows/columns), each painted with its own clip.
+struct PanesInput<'a> {
+    app: &'a SheetApp,
+    painter: &'a Painter,
+    geo: &'a Geo,
+    workbook: &'a Workbook,
+    sheet_index: usize,
+    sheet: &'a Sheet,
+    selection: &'a gridcraft_engine::Selection,
+    outline: Rect,
+    tokens: &'a Tokens,
+}
+
+fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
+    let PanesInput { app, painter, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
+    // Quadrants: (rows, cols, clip).
+    let (sr0, sr1) = geo.scroll_rows(sh);
+    let (sc0, sc1) = geo.scroll_cols(sh);
+    let fr_rows = (0, geo.fr.saturating_sub(1));
+    let fr_cols = (0, geo.fc.saturating_sub(1));
+    let split = pos2(geo.cells.left() + geo.frozen_w, geo.cells.top() + geo.frozen_h);
+    let mut quads = vec![((sr0, sr1), (sc0, sc1), Rect::from_min_max(split, geo.cells.max))];
+    if geo.fr > 0 {
+        quads.push((fr_rows, (sc0, sc1), Rect::from_min_max(pos2(split.x, geo.cells.top()), pos2(geo.cells.right(), split.y))));
+    }
+    if geo.fc > 0 {
+        quads.push(((sr0, sr1), fr_cols, Rect::from_min_max(pos2(geo.cells.left(), split.y), pos2(split.x, geo.cells.bottom()))));
+    }
+    if geo.fr > 0 && geo.fc > 0 {
+        quads.push((fr_rows, fr_cols, Rect::from_min_max(geo.cells.min, split)));
+    }
+    // What of the scrolled cells (and of the frozen ones beside them) shows under the glass.
+    let mut under = Vec::new();
+    let (above, aside) = (geo.before_rows(), geo.before_cols());
+    if let Some((rows, (y0, y1))) = above {
+        under.push((rows, (sc0, sc1), Rect::from_min_max(pos2(split.x, y0), pos2(geo.cells.right(), y1))));
+        if geo.fc > 0 {
+            under.push((rows, fr_cols, Rect::from_min_max(pos2(geo.cells.left(), y0), pos2(split.x, y1))));
+        }
+    }
+    if let Some((cols, (x0, x1))) = aside {
+        under.push(((sr0, sr1), cols, Rect::from_min_max(pos2(x0, split.y), pos2(x1, geo.cells.bottom()))));
+        if geo.fr > 0 {
+            under.push((fr_rows, cols, Rect::from_min_max(pos2(x0, geo.cells.top()), pos2(x1, split.y))));
+        }
+        if let Some((rows, (y0, y1))) = above {
+            under.push((rows, cols, Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))));
+        }
+    }
+    for (rows, cols, clip) in under.iter().chain(&quads) {
+        if rows.0 > rows.1 || cols.0 > cols.1 {
+            continue;
+        }
+        let p = painter.with_clip_rect(*clip);
+        let active_row = app.ui.highlight_active_row.then_some(sel.active.row);
+        paint_quadrant(QuadrantPaint {
+            painter: &p,
+            geo,
+            workbook: wb,
+            sheet_index: si,
+            sheet: sh,
+            rows: *rows,
+            cols: *cols,
+            cf,
+            tokens: t,
+            active_row,
+        });
+        paint_selection(SelectionPaintInput { painter: &p, geo, sheet: sh, selection: sel, outline, tokens: t, app, rows: *rows, cols: *cols });
+    }
+    // Freeze lines.
+    if geo.fr > 0 {
+        painter.line_segment([pos2(geo.cells.left(), split.y), pos2(geo.cells.right(), split.y)], Stroke::new(1.0, Color32::from_gray(150)));
+    }
+    if geo.fc > 0 {
+        painter.line_segment([pos2(split.x, geo.cells.top()), pos2(split.x, geo.cells.bottom())], Stroke::new(1.0, Color32::from_gray(150)));
+    }
+    quads
+}
+
+/// The worksheet is painted virtually, so it needs its own scrollbar rather than a
+/// ScrollArea containing all million rows. Keep the scroll extent stable during a drag.
+fn vertical_scrollbar(app: &mut SheetApp, ui: &mut egui::Ui, sh: &Sheet, geo: &Geo, track_x: (f32, f32), limit: f32, t: &Tokens) {
+    // A workbook that hides its vertical scroll bar leaves it no width.
+    if track_x.1 <= track_x.0 {
+        return;
+    }
+    let track = Rect::from_min_max(pos2(track_x.0, geo.cells.top() + geo.frozen_h), pos2(track_x.1, geo.cells.bottom()));
+    if track.height() <= 0.0 || track.width() <= 0.0 {
+        return;
+    }
+    let visible = track.height() / geo.z;
+    let scroll = app.view().scroll.y;
+    let last = geo.used.map(|r| r.end.row.saturating_add(10)).unwrap_or(100).clamp(100, MAX_ROWS - 1);
+    let content = geo.scroll_top_of(sh, last);
+    let extent = (content - visible).max(scroll).max(0.0).min(limit);
+    let id = ui.scope_id().with("vscroll");
+    let resp = ui.interact(track, id, Sense::click_and_drag());
+    let drag_id = id.with("extent");
+    if resp.drag_started() {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_id, extent));
+    }
+    let extent = if resp.dragged() { ui.ctx().data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(extent) } else { extent };
+    let thumb_h = (track.height() * visible / (extent + visible)).clamp(24.0_f32.min(track.height()), track.height());
+    let travel = track.height() - thumb_h;
+    let thumb_top = track.top() + if extent > 0.0 { travel * (scroll / extent).clamp(0.0, 1.0) } else { 0.0 };
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let prev_id = id.with("prev_scroll");
+    let prev_scroll = ctx.data(|d| d.get_temp::<f32>(prev_id)).unwrap_or(scroll);
+    ctx.data_mut(|d| d.insert_temp(prev_id, scroll));
+    let time_id = id.with("last_t");
+    let interacting = resp.hovered() || resp.dragged();
+    if (scroll - prev_scroll).abs() > 0.1 || interacting {
+        ctx.data_mut(|d| d.insert_temp(time_id, now));
+    }
+    let last_t = ctx.data(|d| d.get_temp::<f64>(time_id)).unwrap_or(-10.0);
+    let age = (now - last_t).max(0.0);
+    let alpha = if interacting || age < 0.85 {
+        1.0_f32
+    } else if age < 1.15 {
+        ctx.request_repaint();
+        (1.0 - (age - 0.85) / 0.30) as f32
+    } else {
+        0.0
+    };
+    if age < 0.85 && !interacting {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
+    let w = if interacting { 8.0_f32 } else { 6.0_f32 }.min((track.width() - 2.0).max(0.0));
+    let thumb = Rect::from_min_size(pos2(track.right() - w - 2.0, thumb_top), vec2(w, thumb_h));
+    if alpha > 0.01 {
+        let base_a = if interacting { 0.52 } else { 0.30 };
+        let a = (alpha * base_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let fill = if t.dark { egui::Color32::from_white_alpha(a) } else { egui::Color32::from_rgba_unmultiplied(15, 23, 42, a) };
+        ui.painter().rect_filled(thumb, 4.0, fill);
+    }
+    let mut next = scroll;
+    if resp.dragged() && travel > 0.0 {
+        next += resp.drag_delta().y / travel * extent;
+    } else if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if p.y < thumb.top() {
+            next -= visible;
+        } else if p.y > thumb.bottom() {
+            next += visible;
+        }
+    }
+    if resp.hovered() {
+        next -= ui.input(|i| i.smooth_scroll_delta.y) / geo.z;
+    }
+    next = next.clamp(0.0, limit);
+    if next != scroll {
+        if let Some(v) = app.view_mut() {
+            v.scroll.y = next;
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The horizontal counterpart of `vertical_scrollbar`, drawn in the sheet tab bar as in Excel. The tab
+/// bar is laid out before the grid, so this reads the last frame's geometry and leaves clamping the
+/// far end to the grid, which runs later in the same frame.
+fn horizontal_scrollbar(app: &mut SheetApp, ui: &mut egui::Ui, track: Rect, t: &Tokens) {
+    app.grid.hscroll = Some(track);
+    if track.height() <= 0.0 || track.width() <= 0.0 {
+        return;
+    }
+    let Some(geo) = app.grid.geo.clone() else { return };
+    let Some(wb) = app.session.active().map(|d| d.wb.clone()) else { return };
+    let Some(sh) = wb.active() else { return };
+    let visible = ((geo.clear().width() - geo.frozen_w) / geo.z).max(0.0);
+    let scroll = app.view().scroll.x;
+    let last = geo.used.map(|r| r.end.col.saturating_add(10)).unwrap_or(26).clamp(26, MAX_COLS - 1);
+    let content = geo.scroll_left_of(sh, last);
+    let extent = (content - visible).max(scroll).max(0.0);
+    let id = ui.scope_id().with("hscroll");
+    let resp = ui.interact(track, id, Sense::click_and_drag());
+    let drag_id = id.with("extent");
+    if resp.drag_started() {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_id, extent));
+    }
+    let extent = if resp.dragged() { ui.ctx().data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(extent) } else { extent };
+    let thumb_w = (track.width() * visible / (extent + visible).max(1.0)).clamp(24.0_f32.min(track.width()), track.width());
+    let travel = track.width() - thumb_w;
+    let offset = if extent > 0.0 { travel * (scroll / extent).clamp(0.0, 1.0) } else { 0.0 };
+    // A right-to-left sheet scrolls towards the left, so its thumb starts at the right end.
+    let dir = if geo.rtl { -1.0 } else { 1.0 };
+    let thumb_left = if geo.rtl { track.right() - thumb_w - offset } else { track.left() + offset };
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let prev_id = id.with("prev_scroll");
+    let prev_scroll = ctx.data(|d| d.get_temp::<f32>(prev_id)).unwrap_or(scroll);
+    ctx.data_mut(|d| d.insert_temp(prev_id, scroll));
+    let time_id = id.with("last_t");
+    let interacting = resp.hovered() || resp.dragged();
+    if (scroll - prev_scroll).abs() > 0.1 || interacting {
+        ctx.data_mut(|d| d.insert_temp(time_id, now));
+    }
+    let last_t = ctx.data(|d| d.get_temp::<f64>(time_id)).unwrap_or(-10.0);
+    let age = (now - last_t).max(0.0);
+    let alpha = if interacting || age < 0.85 {
+        1.0_f32
+    } else if age < 1.15 {
+        ctx.request_repaint();
+        (1.0 - (age - 0.85) / 0.30) as f32
+    } else {
+        0.0
+    };
+    if age < 0.85 && !interacting {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
+    let h = if interacting { 8.0_f32 } else { 6.0_f32 }.min((track.height() - 2.0).max(0.0));
+    let thumb = Rect::from_min_size(pos2(thumb_left, track.center().y - h * 0.5), vec2(thumb_w, h));
+    if alpha > 0.01 {
+        let base_a = if interacting { 0.52 } else { 0.30 };
+        let a = (alpha * base_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let fill = if t.dark { egui::Color32::from_white_alpha(a) } else { egui::Color32::from_rgba_unmultiplied(15, 23, 42, a) };
+        ui.painter().rect_filled(thumb, 4.0, fill);
+    }
+    let mut next = scroll;
+    if resp.dragged() && travel > 0.0 {
+        next += dir * resp.drag_delta().x / travel * extent;
+    } else if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if p.x < thumb.left() {
+            next -= dir * visible;
+        } else if p.x > thumb.right() {
+            next += dir * visible;
+        }
+    }
+    if resp.hovered() {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        next -= (if d.x != 0.0 { dir * d.x } else { d.y }) / geo.z;
+    }
+    next = next.max(0.0);
+    if next != scroll {
+        if let Some(v) = app.view_mut() {
+            v.scroll.x = next;
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The headings' colour goes on under the glass before the grid: beside the scrolled rows under the
+/// ribbon, and over the scrolled columns under the side panel (right-to-left sheets).
+fn paint_before_headers(p: &Painter, geo: &Geo, t: &Tokens) {
+    let r = geo.rect;
+    if geo.before.y > 0.0 {
+        p.rect_filled(Rect::from_min_max(pos2(r.left(), r.top() - geo.before.y), pos2(geo.cells.left(), r.top())), 0.0, t.header_bg);
+    }
+    if geo.before.x > 0.0 {
+        p.rect_filled(Rect::from_min_max(pos2(r.left() - geo.before.x, r.top()), pos2(r.left(), geo.cells.top())), 0.0, t.header_bg);
+    }
+}
+
+pub(crate) fn paint_headers(
+    p: &Painter,
+    geo: &Geo,
+    sh: &Sheet,
+    sel: &gridcraft_engine::Selection,
+    t: &Tokens,
+    quads: &[PaneQuad],
+    headings: &[TableHeading],
+) {
+    let font = theme::ui_font(heading_font_size(geo.z));
+    // The headers' own area: inside the outline bands.
+    let r = Rect::from_min_max(pos2(geo.head_left(), geo.head_top()), geo.rect.max);
+    let top = Rect::from_min_max(pos2(geo.cells.left(), r.top()), pos2(r.right(), geo.cells.top()));
+    let left = Rect::from_min_max(pos2(r.left(), geo.cells.top()), pos2(geo.cells.left(), r.bottom()));
+    p.rect_filled(top, 0.0, t.header_bg);
+    p.rect_filled(left, 0.0, t.header_bg);
+    let bounds = sel.bounds();
+    let col_sel = |c: u32| sel.ranges.iter().any(|x| c >= x.start.col && c <= x.end.col);
+    let row_sel = |rr: u32| sel.ranges.iter().any(|x| rr >= x.start.row && rr <= x.end.row);
+    let full_col = |c: u32| sel.ranges.iter().any(|x| x.is_full_cols() && c >= x.start.col && c <= x.end.col);
+    let full_row = |rr: u32| sel.ranges.iter().any(|x| x.is_full_rows() && rr >= x.start.row && rr <= x.end.row);
+    let _ = bounds;
+    // Hidden columns and rows leave a double divider where they sit, as in Excel.
+    let hidden_mark = Stroke::new(1.0, t.header_text.gamma_multiply(0.6));
+    let mut done_cols = std::collections::HashSet::new();
+    let mut done_rows = std::collections::HashSet::new();
+    for (rows, cols, clip) in quads {
+        let pc = p.with_clip_rect(Rect::from_min_max(pos2(clip.left(), top.top()), pos2(clip.right(), top.bottom())));
+        if cols.0 <= cols.1 {
+            for c in geo.shown_cols(cols.0, cols.1) {
+                if !done_cols.insert((c, clip.left() as i32)) {
+                    continue;
+                }
+                let w = sh.col_width(c) * geo.z;
+                if w <= 0.0 {
+                    continue;
+                }
+                let x = geo.x(sh, c);
+                let cr = Rect::from_min_size(pos2(x, top.top()), vec2(w, top.height()));
+                if col_sel(c) {
+                    pc.rect_filled(cr, 0.0, if full_col(c) { t.header_all_bg } else { t.header_sel_bg });
+                    pc.line_segment([pos2(cr.left(), cr.bottom() - 1.0), pos2(cr.right(), cr.bottom() - 1.0)], Stroke::new(2.0, t.accent));
+                }
+                pc.line_segment([pos2(cr.right() - 0.5, cr.top() + 3.0), pos2(cr.right() - 0.5, cr.bottom())], Stroke::new(1.0, t.header_line));
+                let (before, after) = hidden_around(c, |i| sh.col_width(i));
+                for x in [before.then_some(cr.left()), after.then_some(cr.right())].into_iter().flatten() {
+                    for dx in [-1.5, 1.5] {
+                        pc.line_segment([pos2(x + dx, cr.top() + 3.0), pos2(x + dx, cr.bottom())], hidden_mark);
+                    }
+                }
+                let color = if col_sel(c) { t.header_sel_text } else { t.header_text };
+                match headings.iter().find(|h| h.col == c) {
+                    Some(h) => {
+                        // The name is cut off at the button, as a cell's text is at its neighbour.
+                        let end = h.button.map_or(cr.right(), |b| b.left()) - 2.0;
+                        let room = Rect::from_min_max(cr.min, pos2(end.max(cr.left()), cr.bottom())).intersect(pc.clip_rect());
+                        let pad = 4.0 * (geo.z / DISPLAY_SCALE).max(0.75);
+                        pc.with_clip_rect(room).text(pos2(cr.left() + pad, cr.center().y), Align2::LEFT_CENTER, &h.name, font.clone(), color);
+                        if let Some(b) = h.button {
+                            paint_filter_button(&pc, b, h.filtered);
+                        }
+                    }
+                    None => {
+                        pc.text(cr.center(), Align2::CENTER_CENTER, col_to_letters(c), font.clone(), color);
+                    }
+                }
+            }
+        }
+        let pr = p.with_clip_rect(Rect::from_min_max(pos2(left.left(), clip.top()), pos2(left.right(), clip.bottom())));
+        if rows.0 <= rows.1 {
+            for rr in geo.shown_rows(rows.0, rows.1) {
+                if !done_rows.insert((rr, clip.top() as i32)) {
+                    continue;
+                }
+                let h = sh.row_height(rr) * geo.z;
+                if h <= 0.0 {
+                    continue;
+                }
+                let y = geo.y(sh, rr);
+                let cr = Rect::from_min_size(pos2(left.left(), y), vec2(left.width(), h));
+                if row_sel(rr) {
+                    pr.rect_filled(cr, 0.0, if full_row(rr) { t.header_all_bg } else { t.header_sel_bg });
+                    pr.line_segment([pos2(cr.right() - 1.0, cr.top()), pos2(cr.right() - 1.0, cr.bottom())], Stroke::new(2.0, t.accent));
+                }
+                pr.line_segment([pos2(cr.left() + 3.0, cr.bottom() - 0.5), pos2(cr.right(), cr.bottom() - 0.5)], Stroke::new(1.0, t.header_line));
+                let (before, after) = hidden_around(rr, |i| sh.row_height(i));
+                for y in [before.then_some(cr.top()), after.then_some(cr.bottom())].into_iter().flatten() {
+                    for dy in [-1.5, 1.5] {
+                        pr.line_segment([pos2(cr.left() + 3.0, y + dy), pos2(cr.right(), y + dy)], hidden_mark);
+                    }
+                }
+                let color = if row_sel(rr) { t.header_sel_text } else { t.header_text };
+                pr.text(cr.center(), Align2::CENTER_CENTER, (rr as u64 + 1).to_string(), font.clone(), color);
+            }
+        }
+    }
+    // Corner (select all) and edges.
+    let corner = Rect::from_min_max(r.min, geo.cells.min);
+    p.rect_filled(corner, 0.0, t.header_bg);
+    let tri = vec![
+        pos2(corner.right() - 3.0, corner.top() + 5.0),
+        pos2(corner.right() - 3.0, corner.bottom() - 3.0),
+        pos2(corner.left() + 7.0, corner.bottom() - 3.0),
+    ];
+    p.add(egui::Shape::convex_polygon(tri, Color32::from_gray(190), Stroke::NONE));
+    p.line_segment([pos2(r.left(), geo.cells.top() - 0.5), pos2(r.right(), geo.cells.top() - 0.5)], Stroke::new(1.0, t.header_line));
+    p.line_segment([pos2(geo.cells.left() - 0.5, r.top()), pos2(geo.cells.left() - 0.5, r.bottom())], Stroke::new(1.0, t.header_line));
+}
+
+/// Whether the line before / after visible line `i` is hidden (zero size), so its header edges
+/// get the hidden marker. Line 0 has nothing before it.
+pub(super) fn hidden_around(i: u32, size: impl Fn(u32) -> f32) -> (bool, bool) {
+    (i > 0 && size(i - 1) <= 0.0, i < u32::MAX && size(i + 1) <= 0.0)
+}
+
+/// Paints the validation arrow and input message, notes, the hyperlink tooltip and trace precedent/dependent arrows.
+pub(crate) struct OverlayInput<'a> {
+    app: &'a mut SheetApp,
+    ui: &'a egui::Ui,
+    painter: &'a Painter,
+    geo: &'a Geo,
+    workbook: &'a Workbook,
+    sheet_index: usize,
+    sheet: &'a Sheet,
+    selection: &'a gridcraft_engine::Selection,
+}
+
+pub(crate) fn paint_overlays(input: OverlayInput<'_>) {
+    let OverlayInput { app, ui, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel } = input;
+    // Validation dropdown arrow for the active cell.
+    if app.editor.is_none()
+        && let Some(r) = validation_arrow(sh, geo, sel.active)
+    {
+        let t = Tokens::get(p.ctx());
+        p.rect_filled(r, 2.0, t.sheet_control_bg);
+        p.rect_stroke(r, 2.0, Stroke::new(1.0, t.sheet_control_border), StrokeKind::Inside);
+        crate::icons::paint(p, r.shrink(3.0), crate::icons::Icon::Chevron, t.sheet_control_text);
+    }
+    // Input message of the active cell's validation, hidden while its list is open: it would cover the items.
+    if app.editor.is_none()
+        && app.grid.list_picker != Some(sel.active)
+        && let Some(dv) = sh.validations.iter().find(|d| d.ranges.iter().any(|r| r.contains(sel.active)))
+        && dv.show_input
+        && !(dv.input_title.is_empty() && dv.input_message.is_empty())
+        && !geo.hidden_under_frozen(sh, sel.active)
+    {
+        let r = geo.cell_rect(sh, sel.active);
+        let (at, pivot) = (geo.mirror_pos(pos2(r.left() + 8.0, r.bottom() + 6.0)), if geo.rtl { Align2::RIGHT_TOP } else { Align2::LEFT_TOP });
+        egui::Area::new(egui::Id::unique("dv_input")).fixed_pos(at).pivot(pivot).order(egui::Order::Tooltip).interactable(false).show(
+            ui.ctx(),
+            |ui| {
+                egui::Frame::popup(ui.style()).fill(Color32::from_rgb(0xFF, 0xFF, 0xE1)).show(ui, |ui| {
+                    ui.set_max_width(220.0);
+                    if !dv.input_title.is_empty() {
+                        ui.label(egui::RichText::new(&dv.input_title).strong().color(Color32::BLACK));
+                    }
+                    ui.label(egui::RichText::new(&dv.input_message).color(Color32::BLACK));
+                });
+            },
+        );
+    }
+    // Notes: shown on hover (or always when marked visible).
+    let hover = app.grid.hover_cell;
+    let all_notes = app.session.show_all_notes;
+    for (c, cm) in &sh.comments {
+        let show = cm.visible || (all_notes && !cm.threaded) || hover == Some(*c);
+        if !show || app.grid.drag != Drag::None {
+            continue;
+        }
+        let r = geo.cell_rect(sh, *c);
+        if !p.clip_rect().intersects(r) || geo.hidden_under_frozen(sh, *c) {
+            continue;
+        }
+        let at = pos2(r.right() + 10.0, r.top());
+        p.line_segment([r.right_top(), at + vec2(0.0, 6.0)], Stroke::new(1.0, Color32::from_gray(90)));
+        let (at, pivot) = (geo.mirror_pos(at), if geo.rtl { Align2::RIGHT_TOP } else { Align2::LEFT_TOP });
+        egui::Area::new(egui::Id::unique(("note", c.row, c.col))).fixed_pos(at).pivot(pivot).order(egui::Order::Tooltip).interactable(false).show(
+            ui.ctx(),
+            |ui| {
+                egui::Frame::popup(ui.style()).fill(if cm.threaded { Color32::WHITE } else { Color32::from_rgb(0xFF, 0xFF, 0xE1) }).show(ui, |ui| {
+                    ui.set_max_width(240.0);
+                    ui.label(egui::RichText::new(format!("{}:", cm.author)).strong().color(Color32::BLACK));
+                    ui.label(egui::RichText::new(&cm.text).color(Color32::BLACK));
+                    for (a, t) in &cm.replies {
+                        ui.separator();
+                        ui.label(egui::RichText::new(format!("{a}: {t}")).color(Color32::BLACK));
+                    }
+                });
+            },
+        );
+    }
+    // Hyperlink tooltip.
+    if let Some(h) = hover.and_then(|c| sh.hyperlinks.get(&c))
+        && app.editor.is_none()
+    {
+        let tip = h.tooltip.clone().unwrap_or_else(|| format!("{}\nClick once to follow. Click and hold to select this cell.", h.target));
+        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("link_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+            ui.label(tip);
+        });
+    }
+    if let Some(o) = &app.grid.macro_overlay {
+        crate::macro_editor::paint_overlay(p, geo, sh, o);
+    }
+    // Trace Precedents, Trace Dependents and Trace Error arrows.
+    if let Some(trace) = &app.grid.trace
+        && app.session.active().is_some_and(|d| d.uid == trace.uid && d.revision == trace.revision)
+    {
+        let t = Tokens::get(p.ctx());
+        let clip = p.clip_rect();
+        for a in trace.arrows.iter().filter(|a| a.from.0 == si && a.to.0 == si) {
+            let colour = if a.error { t.sheet_trace_error } else { t.sheet_trace_arrow };
+            let (fr, tr) = (geo.range_rect(sh, a.from.1), geo.range_rect(sh, a.to.1));
+            for (range, rect) in [(a.from.1, fr), (a.to.1, tr)] {
+                if !range.is_single() {
+                    for pane in geo.range_panes(range) {
+                        p.with_clip_rect(pane.intersect(clip)).rect_stroke(rect, 0.0, Stroke::new(1.5, colour), StrokeKind::Inside);
+                    }
+                }
+            }
+            let (from, to) = (fr.center(), tr.center());
+            // An arrow wholly out of view costs nothing (a long Trace Error chain has thousands),
+            // and one from a cell to itself has no direction.
+            if !Rect::from_two_pos(from, to).expand(9.0).intersects(clip) || from.distance(to) < 1.0 {
+                continue;
+            }
+            p.line_segment([from, to], Stroke::new(1.5, colour));
+            p.circle_filled(from, 3.0, colour);
+            let d = (to - from).normalized();
+            let n = vec2(-d.y, d.x);
+            p.add(egui::Shape::convex_polygon(vec![to, to - d * 9.0 + n * 4.0, to - d * 9.0 - n * 4.0], colour, Stroke::NONE));
+        }
+    }
+    let _ = (wb, si);
+}
+
+/// Page Break Preview's pages, or Normal view's page breaks when they show.
+fn paint_print_marks(app: &mut SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
+    if sh.view == gridcraft_engine::model::SheetViewMode::PageBreakPreview {
+        paint_pages(app, p, geo, sh);
+    } else if geo.paper.is_none() && page_breaks_shown(app) {
+        paint_page_breaks(app, p, geo, sh);
+    }
+}
+
+/// Fills [`GridState::pages`] for the active sheet when it is out of date: the printed pages as
+/// printing lays them out, each shown whole (owner, 2026-12-08: an empty sheet showed one tiny
+/// "Page 1" cell in a grey sheet; a page is the paper's worth of cells, not just the used ones).
+fn update_pages(app: &mut SheetApp, sh: &Sheet) {
+    let Some(d) = app.session.active() else { return };
+    let key = (d.uid, d.revision, d.wb.active_sheet());
+    if app.grid.pages.as_ref().is_none_or(|(k, _)| *k != key) {
+        let printed = preview_pages(app, sh, json!({}));
+        // A print area or Fit To prints exactly what it says (and Fit To's scale depends on it), so
+        // those pages stay as they are. Otherwise the same pages, laid out from the same first cell
+        // over a range well past the data, so each reaches the paper's edge.
+        let whole = if sh.print.print_area.is_some() || sh.print.fit_to.is_some() || printed.is_empty() {
+            Vec::new()
+        } else {
+            let area = printed.iter().skip(1).fold(printed[0].0, |a, (r, _)| a.union(r));
+            let end = gridcraft_engine::core::CellRef::new(
+                area.end.row.saturating_add(PAGE_PAD_ROWS).min(gridcraft_engine::core::MAX_ROWS - 1),
+                area.end.col.saturating_add(PAGE_PAD_COLS).min(gridcraft_engine::core::MAX_COLS - 1),
+            );
+            let wide = RangeRef::new(area.start, end).a1();
+            preview_pages(app, sh, json!({"range": wide}))
+                .into_iter()
+                .filter(|(r, _)| r.intersects(&area))
+                .map(|(r, n)| (r, printed.iter().find(|(p, _)| p.start == r.start).map_or(n, |(_, n)| *n)))
+                .collect()
+        };
+        let pages = if whole.len() == printed.len() { whole } else { printed };
+        app.grid.pages = Some((key, pages));
+    }
+}
+
+/// Rows and columns laid out past the printed cells so the last page of Page Break Preview is
+/// whole: more than a page holds at the smallest scale anyone prints at.
+const PAGE_PAD_ROWS: u32 = 400;
+const PAGE_PAD_COLS: u32 = 80;
+
+/// The active sheet's pages from `file.printPreview` with `params`: range and page number.
+fn preview_pages(app: &mut SheetApp, sh: &Sheet, params: serde_json::Value) -> Vec<(RangeRef, u32)> {
+    app.session
+        .run("file.printPreview", params)
+        .ok()
+        .and_then(|v| {
+            v["pageList"].as_array().map(|a| {
+                a.iter()
+                    .filter(|pg| pg["sheet"].as_str() == Some(sh.name.as_str()))
+                    .filter_map(|pg| Some((RangeRef::parse(pg["range"].as_str()?)?, pg["page"].as_u64()? as u32)))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// Whether Normal view shows where pages break: after the workbook's page setup was changed,
+/// or it was previewed or printed, in this session (as Excel), unless turned off in Options.
+pub fn page_breaks_shown(app: &SheetApp) -> bool {
+    app.ui.show_page_breaks && app.session.active().is_some_and(|d| app.grid.page_breaks_on.contains(&d.uid))
+}
+
+/// Normal view's page breaks (owner, 2026-12-06): a grey dashed line where printing starts a new
+/// page, a solid one at a manual page break, across the whole sheet as Excel draws them.
+fn paint_page_breaks(app: &mut SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
+    let c = p.clip_rect();
+    // Excel tiles pages over the whole sheet, empty cells too: lay out from A1 to the farther of
+    // the used range's end and the view's. A print area or fit-to-pages prints only what it
+    // says, so those pages are the printed ones.
+    let range = if sh.print.print_area.is_some() || sh.print.fit_to.is_some() {
+        String::new()
+    } else {
+        let used = sh.used_range().map(|r| r.end).unwrap_or_default();
+        let (row, col) = (geo.row_at(sh, c.bottom()).max(used.row), geo.col_at(sh, c.right()).max(used.col));
+        // In whole steps past the view, so scrolling a little doesn't lay the pages out again and
+        // the last laid-out page's edge (not a real break) stays out of sight.
+        let end = gridcraft_engine::core::CellRef::new(
+            (row / 64).saturating_add(2).saturating_mul(64).min(gridcraft_engine::core::MAX_ROWS - 1),
+            (col / 16).saturating_add(2).saturating_mul(16).min(gridcraft_engine::core::MAX_COLS - 1),
+        );
+        RangeRef::new(gridcraft_engine::core::CellRef::new(0, 0), end).a1()
+    };
+    let Some(d) = app.session.active() else { return };
+    let key = (d.uid, d.revision, d.wb.active_sheet(), range);
+    if app.grid.break_pages.as_ref().is_none_or(|(k, _)| *k != key) {
+        let params = if key.3.is_empty() { json!({}) } else { json!({"range": key.3}) };
+        let pages: Vec<RangeRef> = app
+            .session
+            .run("file.printPreview", params)
+            .ok()
+            .and_then(|v| {
+                v["pageList"].as_array().map(|a| {
+                    a.iter()
+                        .filter(|pg| pg["sheet"].as_str() == Some(sh.name.as_str()))
+                        .filter_map(|pg| RangeRef::parse(pg["range"].as_str()?))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        app.grid.break_pages = Some((key, pages));
+    }
+    let Some((_, pages)) = &app.grid.break_pages else { return };
+    let ink = Color32::from_gray(0x80);
+    let mut xs: Vec<(f32, u32)> = Vec::new();
+    let mut ys: Vec<(f32, u32)> = Vec::new();
+    for r in pages {
+        let rr = geo.range_rect(sh, *r);
+        xs.push((rr.right(), r.end.col + 1));
+        ys.push((rr.bottom(), r.end.row + 1));
+    }
+    for (x, col) in xs
+        .iter()
+        .copied()
+        .chain(sh.print.col_breaks.iter().map(|&b| (geo.range_rect(sh, RangeRef::cell(gridcraft_engine::core::CellRef::new(0, b))).left(), b)))
+    {
+        if x <= c.left() || x >= c.right() {
+            continue;
+        }
+        let manual = sh.print.col_breaks.contains(&col);
+        let x = x.round() - 0.5;
+        let (a, b) = (pos2(x, c.top()), pos2(x, c.bottom()));
+        if manual {
+            p.line_segment([a, b], Stroke::new(1.5, Color32::from_gray(0x50)));
+        } else {
+            p.extend(egui::Shape::dashed_line(&[a, b], Stroke::new(1.0, ink), 4.0, 3.0));
+        }
+    }
+    for (y, row) in ys
+        .iter()
+        .copied()
+        .chain(sh.print.row_breaks.iter().map(|&b| (geo.range_rect(sh, RangeRef::cell(gridcraft_engine::core::CellRef::new(b, 0))).top(), b)))
+    {
+        if y <= c.top() || y >= c.bottom() {
+            continue;
+        }
+        let manual = sh.print.row_breaks.contains(&row);
+        let y = y.round() - 0.5;
+        let (a, b) = (pos2(c.left(), y), pos2(c.right(), y));
+        if manual {
+            p.line_segment([a, b], Stroke::new(1.5, Color32::from_gray(0x50)));
+        } else {
+            p.extend(egui::Shape::dashed_line(&[a, b], Stroke::new(1.0, ink), 4.0, 3.0));
+        }
+    }
+}
+
+fn paint_pages(app: &mut SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
+    update_pages(app, sh);
+    let Some((_, pages)) = &app.grid.pages else { return };
+    if pages.is_empty() {
+        return;
+    }
+    // Grey everything, then clear the printed pages.
+    let mut printed = pages[0].0;
+    for (r, _) in pages {
+        printed = printed.union(r);
+    }
+    let pr = geo.range_rect(sh, printed);
+    let grey = Color32::from_black_alpha(70);
+    let c = p.clip_rect();
+    for r in [
+        Rect::from_min_max(c.min, pos2(c.right(), pr.top())),
+        Rect::from_min_max(pos2(c.left(), pr.bottom()), c.max),
+        Rect::from_min_max(pos2(c.left(), pr.top()), pos2(pr.left(), pr.bottom())),
+        Rect::from_min_max(pos2(pr.right(), pr.top()), pos2(c.right(), pr.bottom())),
+    ] {
+        if r.is_positive() {
+            p.rect_filled(r, 0.0, grey);
+        }
+    }
+    let blue = Color32::from_rgb(0x2E, 0x6F, 0xD8);
+    for (r, n) in pages {
+        let rr = geo.range_rect(sh, *r);
+        if !rr.intersects(c) {
+            continue;
+        }
+        p.extend(egui::Shape::dashed_line(
+            &[rr.left_top(), rr.right_top(), rr.right_bottom(), rr.left_bottom(), rr.left_top()],
+            Stroke::new(2.0, blue),
+            6.0,
+            3.0,
+        ));
+        p.text(
+            rr.center(),
+            Align2::CENTER_CENTER,
+            format!("Page {n}"),
+            theme::ui_bold((rr.height().min(rr.width()) / 6.0).clamp(14.0, 72.0)),
+            Color32::from_black_alpha(45),
+        );
+    }
+    p.rect_stroke(pr, 0.0, Stroke::new(3.0, blue), StrokeKind::Outside);
+    super::print_area_drag::paint_target(app, p, geo, sh);
+}
+
+#[cfg(test)]
+mod trace_arrow_tests {
+    use super::*;
+
+    fn app() -> SheetApp {
+        let mut s = gridcraft_engine::Session::new();
+        s.new_workbook();
+        SheetApp::new(s, Default::default())
+    }
+
+    fn select(app: &mut SheetApp, cell: &str) {
+        app.run("selection.set", json!({"cell": cell})).unwrap();
+    }
+
+    /// What the ribbon's Trace Precedents / Trace Dependents buttons do.
+    fn trace(app: &mut SheetApp, id: &str) {
+        let r = app.run(id, json!({})).unwrap();
+        app.grid.trace = Trace::new(app, r);
+    }
+
+    /// The lines `paint_overlays` draws on the active sheet scrolled by `scroll`, as (tail, head)
+    /// points in the colour given.
+    fn lines_in(app: &mut SheetApp, colour: Color32, scroll: egui::Vec2) -> (Geo, Vec<(Pos2, Pos2)>) {
+        let d = app.session.active().unwrap();
+        let (wb, si, sel) = (d.wb.clone(), d.wb.active_sheet(), d.selection.clone());
+        let sh = wb.sheet(si).unwrap();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let geo = Geo::new(sh, screen, scroll);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().clone();
+            paint_overlays(OverlayInput { app, ui, painter: &p, geo: &geo, workbook: &wb, sheet_index: si, sheet: sh, selection: &sel });
+        });
+        // No renderer consumes the font atlas upload here.
+        out.textures_delta.clear();
+        let mut lines = Vec::new();
+        for s in out.shapes {
+            if let egui::Shape::LineSegment { points, stroke } = s.shape
+                && stroke.color == colour
+            {
+                lines.push((points[0], points[1]));
+            }
+        }
+        (geo, lines)
+    }
+
+    /// The precedent and dependent arrows `paint_overlays` draws on the active sheet.
+    fn arrows(app: &mut SheetApp) -> (Geo, Vec<(Pos2, Pos2)>) {
+        lines_in(app, Tokens::light().sheet_trace_arrow, vec2(0.0, 0.0))
+    }
+
+    /// The arrows Trace Error draws between cells showing the error.
+    fn error_arrows(app: &mut SheetApp) -> (Geo, Vec<(Pos2, Pos2)>) {
+        lines_in(app, Tokens::light().sheet_trace_error, vec2(0.0, 0.0))
+    }
+
+    /// Cell centres for an arrow from `from` to `to`.
+    fn link(app: &SheetApp, geo: &Geo, from: &str, to: &str) -> (Pos2, Pos2) {
+        (center(app, geo, from), center(app, geo, to))
+    }
+
+    /// The H column of the sheet measured in Excel, H4 selected: Trace Error on H4 leads to H2,
+    /// whose own reference H1 has no error.
+    fn h_column() -> SheetApp {
+        let mut app = app();
+        for (c, v) in [("E1", "10"), ("H1", "0"), ("H2", "=10/H1"), ("H3", "=H2+E1"), ("H4", "=H3*1")] {
+            app.run("cell.set", json!({"cell": c, "input": v})).unwrap();
+        }
+        select(&mut app, "H4");
+        app
+    }
+
+    fn center(app: &SheetApp, geo: &Geo, cell: &str) -> Pos2 {
+        let d = app.session.active().unwrap();
+        let sh = d.wb.sheet(d.wb.active_sheet()).unwrap();
+        geo.cell_rect(sh, CellRef::parse(cell).unwrap()).center()
+    }
+
+    #[test]
+    fn precedent_arrows_stay_on_the_traced_cell_when_the_selection_moves() {
+        let mut app = app();
+        for (c, v) in [("B2", "1"), ("B3", "2"), ("D2", "1"), ("D3", "2"), ("F7", "=B2+B3+SUM(D2:D3)")] {
+            app.run("cell.set", json!({"cell": c, "input": v})).unwrap();
+        }
+        select(&mut app, "F7");
+        trace(&mut app, "formulas.tracePrecedents");
+        select(&mut app, "H7");
+        let (geo, lines) = arrows(&mut app);
+        assert_eq!(lines.len(), 3, "B2, B3 and D2:D3: {lines:?}");
+        let f7 = center(&app, &geo, "F7");
+        assert!(lines.iter().all(|&(_, head)| head == f7), "every arrow points at F7, not at the active H7: {lines:?}");
+    }
+
+    #[test]
+    fn dependent_arrows_stay_on_the_traced_cell_when_the_selection_moves() {
+        let mut app = app();
+        for (c, v) in [("B2", "1"), ("D4", "=B2*2"), ("E6", "=B2+1")] {
+            app.run("cell.set", json!({"cell": c, "input": v})).unwrap();
+        }
+        select(&mut app, "B2");
+        trace(&mut app, "formulas.traceDependents");
+        select(&mut app, "C9");
+        let (geo, lines) = arrows(&mut app);
+        assert_eq!(lines.len(), 2, "D4 and E6: {lines:?}");
+        let b2 = center(&app, &geo, "B2");
+        assert!(lines.iter().all(|&(tail, _)| tail == b2), "every arrow starts at B2, not at the active C9: {lines:?}");
+    }
+
+    #[test]
+    fn arrows_stay_on_the_sheet_of_the_traced_cell() {
+        let mut app = app();
+        app.run("home.insertSheet", json!({"name": "Two"})).unwrap();
+        app.run("cell.set", json!({"sheet": "Sheet1", "cell": "B2", "input": "1"})).unwrap();
+        app.run("sheet.activate", json!({"sheet": "Two"})).unwrap();
+        app.run("cell.set", json!({"cell": "F7", "input": "=Sheet1!B2"})).unwrap();
+        select(&mut app, "F7");
+        trace(&mut app, "formulas.tracePrecedents");
+        // The precedent lives on Sheet1, but the arrow belongs to Two's F7.
+        app.run("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        assert!(arrows(&mut app).1.is_empty(), "no arrow on Sheet1 from B2 to where F7 would be");
+    }
+
+    #[test]
+    fn inserting_a_row_removes_the_arrows() {
+        let mut app = app();
+        app.run("cell.set", json!({"cell": "B2", "input": "1"})).unwrap();
+        app.run("cell.set", json!({"cell": "F7", "input": "=B2"})).unwrap();
+        select(&mut app, "F7");
+        trace(&mut app, "formulas.tracePrecedents");
+        assert_eq!(arrows(&mut app).1.len(), 1);
+        app.run("home.insertRows", json!({"rows": "4"})).unwrap();
+        assert!(arrows(&mut app).1.is_empty(), "F7 is now F8: the old arrows would point at the wrong cell");
+    }
+
+    #[test]
+    fn arrows_stay_in_their_workbook() {
+        let mut app = app();
+        app.session.new_workbook();
+        // Two books with the same cells and the same revision: only the document tells them apart.
+        for book in [1, 0] {
+            app.session.set_active(book);
+            app.run("cell.set", json!({"cell": "B2", "input": "1"})).unwrap();
+            app.run("cell.set", json!({"cell": "F7", "input": "=B2"})).unwrap();
+        }
+        select(&mut app, "F7");
+        trace(&mut app, "formulas.tracePrecedents");
+        assert_eq!(arrows(&mut app).1.len(), 1);
+        app.session.set_active(1);
+        let revisions: Vec<u64> = app.session.documents().iter().map(|d| d.revision).collect();
+        assert_eq!(revisions[0], revisions[1]);
+        assert!(arrows(&mut app).1.is_empty(), "Book1's arrows are not drawn on Book2");
+    }
+
+    #[test]
+    fn precedent_arrows_stay_through_a_zoom() {
+        let mut app = app();
+        app.run("home.insertSheet", json!({"name": "Two"})).unwrap();
+        app.run("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        app.run("cell.set", json!({"cell": "B2", "input": "1"})).unwrap();
+        app.run("cell.set", json!({"cell": "F7", "input": "=B2"})).unwrap();
+        select(&mut app, "F7");
+        trace(&mut app, "formulas.tracePrecedents");
+        app.run("view.zoom", json!({"percent": 75})).unwrap();
+        let (geo, lines) = arrows(&mut app);
+        assert_eq!(lines, [(center(&app, &geo, "B2"), center(&app, &geo, "F7"))], "#3097");
+        // Zooming another sheet leaves them too, and they are back on returning to their sheet.
+        app.run("sheet.activate", json!({"sheet": "Two"})).unwrap();
+        app.run("view.zoom", json!({"percent": 200})).unwrap();
+        assert!(arrows(&mut app).1.is_empty());
+        app.run("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        let (geo, lines) = arrows(&mut app);
+        assert_eq!(lines, [(center(&app, &geo, "B2"), center(&app, &geo, "F7"))]);
+    }
+
+    #[test]
+    fn trace_error_draws_the_links_to_the_source_in_the_error_colour() {
+        let mut app = h_column();
+        trace(&mut app, "formulas.traceError");
+        select(&mut app, "A1");
+        let (geo, red) = error_arrows(&mut app);
+        assert_eq!(red, [link(&app, &geo, "H2", "H3"), link(&app, &geo, "H3", "H4")], "H2 → H3 → H4, from the source outwards");
+        let (geo, blue) = arrows(&mut app);
+        assert_eq!(blue, [link(&app, &geo, "H1", "H2")], "the source's own reference, like a precedent arrow; none from E1");
+        assert_ne!(Tokens::light().sheet_trace_error, Tokens::light().sheet_trace_arrow);
+    }
+
+    #[test]
+    fn trace_error_boxes_a_range_feeding_the_source() {
+        let mut app = app();
+        for (c, v) in [("A2", "5"), ("J1", "=XLOOKUP(99,A2:A3,A2:A3)"), ("J2", "=J1")] {
+            app.run("cell.set", json!({"cell": c, "input": v})).unwrap();
+        }
+        select(&mut app, "J2");
+        trace(&mut app, "formulas.traceError");
+        let (geo, red) = error_arrows(&mut app);
+        assert_eq!(red, [link(&app, &geo, "J1", "J2")]);
+        let d = app.session.active().unwrap();
+        let range = geo.range_rect(d.wb.sheet(0).unwrap(), RangeRef::parse("A2:A3").unwrap());
+        let (_, blue) = arrows(&mut app);
+        assert_eq!(blue, [(range.center(), center(&app, &geo, "J1"))], "one arrow from the middle of A2:A3, not two");
+    }
+
+    #[test]
+    fn remove_arrows_and_edits_clear_trace_error_arrows() {
+        let mut app = h_column();
+        trace(&mut app, "formulas.traceError");
+        assert_eq!(error_arrows(&mut app).1.len(), 2);
+        // What the ribbon's Remove Arrows button does.
+        app.grid.trace = None;
+        assert!(error_arrows(&mut app).1.is_empty() && arrows(&mut app).1.is_empty());
+        trace(&mut app, "formulas.traceError");
+        app.run("cell.set", json!({"cell": "H1", "input": "2"})).unwrap();
+        assert!(error_arrows(&mut app).1.is_empty(), "a change to the workbook removes them");
+    }
+
+    #[test]
+    fn trace_error_arrows_follow_the_zoom() {
+        let mut app = h_column();
+        trace(&mut app, "formulas.traceError");
+        let (_, before) = error_arrows(&mut app);
+        for id in ["view.zoom", "view.zoom100", "view.zoomToSelection"] {
+            app.run(id, json!({"percent": 150, "viewWidth": 1200.0, "viewHeight": 800.0})).unwrap();
+        }
+        app.run("view.zoom", json!({"percent": 150})).unwrap();
+        let (geo, red) = error_arrows(&mut app);
+        assert_eq!(red, [link(&app, &geo, "H2", "H3"), link(&app, &geo, "H3", "H4")], "still there after zooming: {red:?}");
+        let length = |(a, b): (Pos2, Pos2)| a.distance(b);
+        assert!((length(red[0]) / length(before[0]) - 1.5).abs() < 0.05, "1.5 times as long at 150%: {red:?} {before:?}");
+        assert_eq!(arrows(&mut app).1.len(), 1);
+        // Undoing the zoom is an edit like any other.
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(error_arrows(&mut app).1.is_empty());
+    }
+
+    #[test]
+    fn trace_error_arrows_stay_on_the_sheets_they_link() {
+        let mut app = app();
+        app.run("home.insertSheet", json!({"name": "Two"})).unwrap();
+        for (c, v) in [("A1", "=1/0"), ("A2", "=A1")] {
+            app.run("cell.set", json!({"cell": c, "input": v})).unwrap();
+        }
+        app.run("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+        for (c, v) in [("B1", "=Two!A2"), ("C1", "=B1")] {
+            app.run("cell.set", json!({"cell": c, "input": v})).unwrap();
+        }
+        select(&mut app, "C1");
+        trace(&mut app, "formulas.traceError");
+        let (geo, red) = error_arrows(&mut app);
+        assert_eq!(red, [link(&app, &geo, "B1", "C1")], "Two!A2 → B1 crosses sheets and isn't drawn");
+        app.run("sheet.activate", json!({"sheet": "Two"})).unwrap();
+        let (geo, red) = error_arrows(&mut app);
+        assert_eq!(red, [link(&app, &geo, "A1", "A2")], "the part of the chain on Two shows there");
+    }
+
+    #[test]
+    fn a_long_chain_paints_only_the_arrows_in_view() {
+        let mut app = app();
+        let formulas: Vec<[String; 1]> = (1..=3000).map(|r| [if r == 1 { "=1/0".to_string() } else { format!("=A{}", r - 1) }]).collect();
+        app.run("range.setValues", json!({"range": "A1", "values": formulas})).unwrap();
+        select(&mut app, "A3000");
+        trace(&mut app, "formulas.traceError");
+        assert_eq!(app.grid.trace.as_ref().map(|t| t.arrows.len()), Some(2999));
+        let colour = Tokens::light().sheet_trace_error;
+        let (geo, top) = lines_in(&mut app, colour, vec2(0.0, 0.0));
+        assert!((30..=60).contains(&top.len()), "the rows on screen: {}", top.len());
+        assert_eq!(top.first().copied(), Some(link(&app, &geo, "A1", "A2")));
+        let (_, further) = lines_in(&mut app, colour, vec2(0.0, 20.0 * 1500.0));
+        assert!((30..=60).contains(&further.len()), "{}", further.len());
+    }
+}
+
+#[cfg(test)]
+mod page_break_preview_tests {
+    use super::*;
+
+    fn app() -> SheetApp {
+        let mut s = gridcraft_engine::Session::new();
+        s.new_workbook();
+        SheetApp::new(s, Default::default())
+    }
+
+    fn pages(app: &mut SheetApp) -> Vec<(RangeRef, u32)> {
+        let sh = app.session.active().unwrap().wb.active().unwrap().clone();
+        update_pages(app, &sh);
+        app.grid.pages.as_ref().unwrap().1.clone()
+    }
+
+    /// Owner, 2026-12-08: an empty sheet (and a small table) showed one tiny "Page 1" over the
+    /// used cells; the page is the paper's worth of cells.
+    #[test]
+    fn page_break_preview_shows_whole_pages() {
+        let mut app = app();
+        let empty = pages(&mut app);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].0.start, gridcraft_engine::core::CellRef::new(0, 0));
+        assert!(empty[0].0.end.row > 20 && empty[0].0.end.col > 3, "{:?}", empty[0].0.a1());
+        app.run("range.setValues", json!({"range": "A1:G7", "values": vec![vec![8; 7]; 7]})).unwrap();
+        let small = pages(&mut app);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].1, 1);
+        assert_eq!(small[0].0, empty[0].0, "the same whole page");
+        // Two pages down: both whole, numbered as printing numbers them.
+        app.run("cell.set", json!({"cell": "A100", "input": "x"})).unwrap();
+        let two = pages(&mut app);
+        assert!(two.len() >= 2, "{two:?}");
+        assert_eq!(two.iter().map(|(_, n)| *n).collect::<Vec<_>>(), (1..=two.len() as u32).collect::<Vec<_>>());
+        // A print area prints just that.
+        app.run("pageLayout.printArea", json!({"range": "B2:C3"})).unwrap();
+        let area = pages(&mut app);
+        assert_eq!(area.iter().map(|(r, _)| r.a1()).collect::<Vec<_>>(), ["B2:C3"]);
+    }
+}

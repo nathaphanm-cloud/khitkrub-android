@@ -1,0 +1,15 @@
+KhitKrub for Android (คิดครับ สำหรับ Android)
+Copyright 2026 KhitKrub Android Contributors
+
+This project's original Android application code (Kotlin / Jetpack Compose) and Rust UniFFI bridge
+(`engine/crates/khitkrub-ffi`) are licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Core Engine & Upstream Attribution
+----------------------------------
+The spreadsheet engine (`engine/`) and the shared KrubOffice libraries (`krub-ui/`) originate from
+KhitKrub (https://github.com/chanonss/kruboffice-desktop, `sources/khitkrub` and `sources/krub-ui`)
+by Chanon Sarasuk, which is a fork of GridCraft (https://github.com/storytold/gridcraft) by the
+ArtCraft team, licensed under `MIT OR Apache-2.0`. See `engine/NOTICE` and `engine/ATTRIBUTION.md`
+for complete upstream and Rust crate attributions.
+
+KhitKrub for Android is not an ArtCraft product and is not affiliated with Microsoft.

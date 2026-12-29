@@ -1,0 +1,28 @@
+[package]
+name = "khitkrub-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "UniFFI Android bridge for KhitKrub (gridcraft-engine)"
+publish = false
+
+[lib]
+name = "khitkrub_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[dependencies]
+gridcraft-engine = { workspace = true }
+gridcraft-chart = { workspace = true }
+gridcraft-model = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+uniffi = "0.33"

@@ -1,0 +1,105 @@
+use super::controls::{act, control_keytip, keytip, menu_items, sep};
+use super::{Icon, SheetApp, Ui, big_button, big_split_button, json, keytip_table, small_button};
+
+pub(super) fn data(app: &mut SheetApp, ui: &mut Ui) {
+    let gd = big_button(ui, Icon::Folder, "Get Data\n(Text/CSV)", "Import a text or CSV file", false);
+    control_keytip(app, ui, &gd, "data.getData");
+    if gd.clicked() {
+        app.open_dialog("open", json!({}));
+    }
+    sep(ui);
+    crate::ribbon_layout::column(ui, |ui| {
+        let __k = small_button(ui, Icon::SortAsc, "", "Sort A to Z", false);
+        control_keytip(app, ui, &__k, "data.sortAscending");
+        if __k.clicked() {
+            act(app, "data.sortAscending", json!({}));
+        }
+        let __k = small_button(ui, Icon::SortDesc, "", "Sort Z to A", false);
+        control_keytip(app, ui, &__k, "data.sortDescending");
+        if __k.clicked() {
+            act(app, "data.sortDescending", json!({}));
+        }
+    });
+    let __k = big_button(ui, Icon::SortFilter, "Sort", "Custom Sort", false);
+    control_keytip(app, ui, &__k, "dialog:sort");
+    if __k.clicked() {
+        app.open_dialog("sort", json!({}));
+    }
+    let __k = big_button(ui, Icon::Filter, "Filter", "Filter", false);
+    control_keytip(app, ui, &__k, "data.filter");
+    if __k.clicked() {
+        act(app, "data.filter", json!({}));
+    }
+    crate::ribbon_layout::column(ui, |ui| {
+        ui.horizontal(|ui| {
+            let __k = small_button(ui, Icon::Eraser, "Clear", "Clear Filter", false);
+            control_keytip(app, ui, &__k, "data.clearFilter");
+            if __k.clicked() {
+                act(app, "data.clearFilter", json!({}));
+            }
+            let __k = small_button(ui, Icon::Redo, "Reapply", "Reapply", false);
+            control_keytip(app, ui, &__k, "data.reapply");
+            if __k.clicked() {
+                act(app, "data.reapply", json!({}));
+            }
+        });
+    });
+    sep(ui);
+    let __k = big_button(ui, Icon::TextColumns, "Text to\nColumns", "Text to Columns", false);
+    control_keytip(app, ui, &__k, "dialog:textToColumns");
+    if __k.clicked() {
+        app.open_dialog("textToColumns", json!({}));
+    }
+    let __k = big_button(ui, Icon::Duplicates, "Remove\nDuplicates", "Remove Duplicates", false);
+    control_keytip(app, ui, &__k, "dialog:removeDuplicates");
+    if __k.clicked() {
+        app.open_dialog("removeDuplicates", json!({}));
+    }
+    // Dropdown (DROP.1): a list without formulas, beside Data Validation rather than inside it.
+    let dd = big_button(ui, Icon::Dropdown, "Drop-\ndown", "Dropdown", true);
+    control_keytip(app, ui, &dd, "data.dropdown");
+    egui::Popup::menu(&dd).show(|ui| {
+        menu_items(
+            app,
+            ui,
+            &[
+                ("Insert Dropdown…", "dialog:dropdown", json!({})),
+                ("Edit Dropdown…", "dialog:dropdown", json!({})),
+                ("Remove Dropdowns", "data.dropdown", json!({"clear": true})),
+            ],
+        );
+    });
+    let (dv_main, dv) = big_split_button(ui, Icon::Validation, "Data\nValidation", "Data Validation");
+    if dv_main.clicked() {
+        app.open_dialog("dataValidation", json!({}));
+    }
+    for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["data.validation", "data.circleInvalid"]) {
+        keytip(app, ui, sequence, dv.rect.center_bottom());
+    }
+    egui::Popup::menu(&dv).show(|ui| {
+        menu_items(
+            app,
+            ui,
+            &[
+                ("Data Validation…", "dialog:dataValidation", json!({})),
+                ("Circle Invalid Data", "data.circleInvalid", json!({})),
+                ("Clear Validation", "data.validation", json!({"clear": true})),
+            ],
+        );
+    });
+    sep(ui);
+    crate::ribbon_layout::column(ui, |ui| {
+        ui.horizontal(|ui| {
+            let __k = small_button(ui, Icon::Group, "Group", "Group", false);
+            control_keytip(app, ui, &__k, "data.group");
+            if __k.clicked() {
+                act(app, "data.group", json!({}));
+            }
+            let __k = small_button(ui, Icon::Ungroup, "Ungroup", "Ungroup", false);
+            control_keytip(app, ui, &__k, "data.ungroup");
+            if __k.clicked() {
+                act(app, "data.ungroup", json!({}));
+            }
+        });
+    });
+}
