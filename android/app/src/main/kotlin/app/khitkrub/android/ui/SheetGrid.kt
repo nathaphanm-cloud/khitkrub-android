@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -135,9 +136,10 @@ fun SheetGrid(
         val h = (viewSize.height - headH) / unit
         val x0 = state.colLeft(c); val x1 = state.colLeft(c + 1)
         val y0 = state.rowTop(r); val y1 = state.rowTop(r + 1)
-        if (x0 < state.scrollX) state.scrollX = x0
+        // A cell wider or taller than the view: show its left / top edge, where typing starts.
+        if (x0 < state.scrollX || x1 - x0 > w) state.scrollX = x0
         else if (x1 > state.scrollX + w) state.scrollX = max(0f, x1 - w)
-        if (y0 < state.scrollY) state.scrollY = y0
+        if (y0 < state.scrollY || y1 - y0 > h) state.scrollY = y0
         else if (y1 > state.scrollY + h) state.scrollY = max(0f, y1 - h)
     }
     state.ensureVisible = ::ensureVisible
@@ -162,6 +164,7 @@ fun SheetGrid(
 
     Box(
         modifier
+            .clipToBounds()
             .onSizeChanged { viewSize = it }
             .focusRequester(gridFocus)
             .focusable()
@@ -507,16 +510,21 @@ fun SheetGrid(
         // In-cell editor: a real text field, so Gboard, Thai keyboards and voice typing work.
         if (state.editing && !state.editInFormulaBar) {
             val r = state.selection.activeRow.toInt(); val c = state.selection.activeCol.toInt()
-            val x = headW + (state.colLeft(c) - state.scrollX) * unit
-            val y = headH + (state.rowTop(r) - state.scrollY) * unit
-            val cw = max((state.colLeft(c + 1) - state.colLeft(c)) * unit, 80f * density.density)
-            val ch = max((state.rowTop(r + 1) - state.rowTop(r)) * unit, 28f * density.density)
+            // Over the cell, but always inside the grid: a very wide or tall cell (long wrapped
+            // text) gets an editor the size of the visible area, never one over the toolbars.
+            val maxW = (viewSize.width - headW).coerceAtLeast(80f * density.density)
+            val maxH = ((viewSize.height - headH) * 0.5f).coerceAtLeast(40f * density.density)
+            val cw = ((state.colLeft(c + 1) - state.colLeft(c)) * unit).coerceIn(min(120f * density.density, maxW), maxW)
+            val ch = ((state.rowTop(r + 1) - state.rowTop(r)) * unit).coerceIn(32f * density.density, maxH)
+            val x = (headW + (state.colLeft(c) - state.scrollX) * unit).coerceIn(headW, max(headW, viewSize.width - cw))
+            val y = (headH + (state.rowTop(r) - state.scrollY) * unit).coerceIn(headH, max(headH, viewSize.height - ch))
             with(density) {
                 BasicTextField(
                     value = state.editValue,
                     onValueChange = { state.editValue = it },
-                    singleLine = true,
-                    textStyle = TextStyle(fontSize = (11f * state.zoom * 1.333f).coerceIn(12f, 28f).sp),
+                    singleLine = ch < 60f * density.density,
+                    maxLines = if (ch < 60f * density.density) 1 else 20,
+                    textStyle = TextStyle(fontSize = (11f * state.zoom * 1.333f).coerceIn(14f, 28f).sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { state.commitEdit(1, 0); gridFocus.requestFocus() }),
                     modifier = Modifier
