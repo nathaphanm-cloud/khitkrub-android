@@ -105,6 +105,12 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
     @Suppress("UNUSED_VARIABLE") val rev = state.revision
 
     LaunchedEffect(Unit) { gridFocus.requestFocus() }
+    // Back while typing: keep the entry and close the keyboard, don't leave the workbook.
+    androidx.activity.compose.BackHandler(enabled = state.editing) {
+        state.commitEdit(0, 0)
+        keyboard?.hide()
+        gridFocus.requestFocus()
+    }
 
     Column(Modifier.fillMaxSize().background(Color.White).statusBarsPadding().navigationBarsPadding().imePadding()) {
         // Title bar.

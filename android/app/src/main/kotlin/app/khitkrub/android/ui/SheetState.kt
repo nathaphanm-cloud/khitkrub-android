@@ -279,6 +279,7 @@ class SheetState(doc: KhitKrubDocument, val host: SheetHost, zoom: Float, var re
             Key.Enter, Key.NumPadEnter -> { commitEdit(if (e.isShiftPressed) -1 else 1, 0); backToGrid(); true }
             Key.Tab -> { commitEdit(0, if (e.isShiftPressed) -1 else 1); backToGrid(); true }
             Key.Escape -> { cancelEdit(); backToGrid(); true }
+            Key.Back -> { commitEdit(0, 0); backToGrid(); true }
             else -> false
         }
     }

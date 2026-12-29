@@ -92,6 +92,7 @@ enum class GridAction { Cut, Copy, Paste, Clear, InsertRow, DeleteRow, InsertCol
  * left edges and row top edges in sheet units, 96 per inch) comes from [SheetState]; this only
  * draws the part on screen and turns touches, mouse clicks and keys into calls back to it.
  */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun SheetGrid(
     state: SheetState,
@@ -120,7 +121,9 @@ fun SheetGrid(
     val headW = 44f * density.density
     val headH = 24f * density.density
 
+    // Read the zoom when the touch happens: the pointer handlers outlive this composition.
     fun cellAt(p: Offset): Pair<Int, Int>? {
+        val unit = density.density * state.zoom
         if (p.x < headW || p.y < headH) return null
         val x = (p.x - headW) / unit + state.scrollX
         val y = (p.y - headH) / unit + state.scrollY
@@ -138,6 +141,24 @@ fun SheetGrid(
         else if (y1 > state.scrollY + h) state.scrollY = max(0f, y1 - h)
     }
     state.ensureVisible = ::ensureVisible
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    // Closing the on-screen keyboard (Back, the keyboard's hide key) finishes the entry: the
+    // window resizes for the keyboard, so the grid grows back by the keyboard's height.
+    val shrunkBy = remember { intArrayOf(0, 0) } // [height when typing began, lowest height since]
+    LaunchedEffect(viewSize.height, state.editing) {
+        val hgt = viewSize.height
+        if (!state.editing) { shrunkBy[0] = 0; shrunkBy[1] = 0; return@LaunchedEffect }
+        if (shrunkBy[0] == 0) { shrunkBy[0] = hgt; shrunkBy[1] = hgt }
+        shrunkBy[1] = min(shrunkBy[1], hgt)
+        val keyboardGap = 120f * density.density
+        if (shrunkBy[0] - shrunkBy[1] > keyboardGap && hgt - shrunkBy[1] > keyboardGap) {
+            state.commitEdit(0, 0); gridFocus.requestFocus()
+        }
+    }
+    // The keyboard shrinks the grid: keep the cell being typed in on screen.
+    LaunchedEffect(viewSize, state.editing, state.editSession) {
+        if (state.editing && viewSize.height > 0) ensureVisible(state.selection.activeRow.toInt(), state.selection.activeCol.toInt())
+    }
 
     Box(
         modifier
@@ -226,7 +247,7 @@ fun SheetGrid(
                                     if (e.keyboardModifiers.isShiftPressed) state.extendTo(hit.first, hit.second) else state.selectCell(hit.first, hit.second)
                                     dragging = true
                                 } else {
-                                    headerClick(state, ch.position, headW, headH, unit)
+                                    headerClick(state, ch.position, headW, headH, density.density * state.zoom)
                                 }
                                 ch.consume()
                             }
@@ -245,11 +266,28 @@ fun SheetGrid(
                     onTap = { p ->
                         gridFocus.requestFocus()
                         val hit = cellAt(p)
-                        if (hit == null) { headerClick(state, p, headW, headH, unit); return@detectTapGestures }
-                        if (state.editing) state.commitEdit(0, 0)
-                        if (state.isActive(hit.first, hit.second) && !state.readOnly) state.beginEdit(null) else state.selectCell(hit.first, hit.second)
+                        if (hit == null) { headerClick(state, p, headW, headH, density.density * state.zoom); return@detectTapGestures }
+                        if (state.editing) {
+                            // A tap while typing finishes the entry and closes the keyboard; on
+                            // another cell it also moves there.
+                            state.commitEdit(0, 0)
+                            keyboard?.hide()
+                            if (!state.isActive(hit.first, hit.second)) state.selectCell(hit.first, hit.second)
+                            return@detectTapGestures
+                        }
+                        // A tap selects; a tap on the selected cell opens the menu (as Excel on
+                        // phones). Typing: double-tap, the keyboard button, or a hardware key.
+                        if (state.isActive(hit.first, hit.second)) menuAt = IntOffset(p.x.roundToInt(), p.y.roundToInt())
+                        else state.selectCell(hit.first, hit.second)
                     },
-                    onDoubleTap = { p -> cellAt(p)?.let { state.selectCell(it.first, it.second); if (!state.readOnly) state.beginEdit(null) } },
+                    onDoubleTap = { p ->
+                        gridFocus.requestFocus()
+                        cellAt(p)?.let {
+                            if (state.editing) state.commitEdit(0, 0)
+                            if (!state.isActive(it.first, it.second)) state.selectCell(it.first, it.second)
+                            if (!state.readOnly) state.beginEdit(null)
+                        }
+                    },
                 )
             }
             .pointerInput(Unit) {
@@ -257,7 +295,7 @@ fun SheetGrid(
                 detectDragGesturesAfterLongPress(
                     onDragStart = { p -> cellAt(p)?.let { if (!state.isSelected(it.first, it.second)) state.selectCell(it.first, it.second) } },
                     onDrag = { ch, _ -> cellAt(ch.position)?.let { state.extendTo(it.first, it.second) } },
-                    onDragEnd = { menuAt = state.selectionCorner(headW, headH, unit) },
+                    onDragEnd = { menuAt = state.selectionCorner(headW, headH, density.density * state.zoom) },
                 )
             }
             .pointerInput(Unit) {
@@ -495,6 +533,7 @@ fun SheetGrid(
 
         DropdownMenu(expanded = menuAt != null, onDismissRequest = { menuAt = null }, offset = with(density) { androidx.compose.ui.unit.DpOffset((menuAt?.x ?: 0).toDp(), ((menuAt?.y ?: 0) - viewSize.height).toDp()) }) {
             @Composable fun item(label: String, a: GridAction) = DropdownMenuItem(text = { Text(label) }, onClick = { menuAt = null; onAction(a) })
+            if (!state.readOnly) DropdownMenuItem(text = { Text("แก้ไขเซลล์") }, onClick = { menuAt = null; state.beginEdit(null) })
             item("ตัด", GridAction.Cut); item("คัดลอก", GridAction.Copy); item("วาง", GridAction.Paste)
             item("ล้างเนื้อหา", GridAction.Clear)
             HorizontalDivider()
