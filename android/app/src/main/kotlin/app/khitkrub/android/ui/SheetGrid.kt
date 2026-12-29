@@ -85,7 +85,7 @@ private val Accent = Color(0xFF0F7B6C)
 private val SelFill = Color(0x220F7B6C)
 
 /** Context-menu entries the grid asks the screen to run. */
-enum class GridAction { Cut, Copy, Paste, Clear, InsertRow, DeleteRow, InsertCol, DeleteCol, SortAsc, SortDesc }
+enum class GridAction { Cut, Copy, Paste, Clear, InsertRow, DeleteRow, InsertCol, DeleteCol, SortAsc, SortDesc, ColWidth, RowHeight, AutofitCol, AutofitRow, HideCol, HideRow, Unhide }
 
 /**
  * The spreadsheet itself: headers, cells, the selection and the in-cell editor. Geometry (column
@@ -103,6 +103,7 @@ fun SheetGrid(
     val measurer = rememberTextMeasurer(cacheSize = 256)
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
+    var resizing by remember { mutableStateOf<String?>(null) }
     val editorFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     var fling by remember { mutableStateOf<Job?>(null) }
@@ -144,6 +145,60 @@ fun SheetGrid(
             .focusRequester(gridFocus)
             .focusable()
             .onPreviewKeyEvent { e -> if (state.editing) false else state.onGridKey(e) }
+            // Header edges first: drag a column header's right edge or a row header's bottom edge
+            // to resize (touch or mouse); double-tap the edge to fit the contents.
+            .pointerInput(Unit) {
+                var lastUp = 0L
+                var lastEdge = ""
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val mouse = down.type == PointerType.Mouse
+                    val zone = (if (mouse) 5f else 14f) * density.density
+                    val p = down.position
+                    val u = density.density * state.zoom
+                    var col = -1; var row = -1
+                    if (p.y < headH && p.x > headW) {
+                        val x = (p.x - headW) / u + state.scrollX
+                        val c = state.colAt(x)
+                        val right = headW + (state.colLeft(c + 1) - state.scrollX) * u
+                        val left = headW + (state.colLeft(c) - state.scrollX) * u
+                        col = if (abs(p.x - right) <= zone) c else if (c > 0 && abs(p.x - left) <= zone) c - 1 else -1
+                    } else if (p.x < headW && p.y > headH) {
+                        val y = (p.y - headH) / u + state.scrollY
+                        val r = state.rowAt(y)
+                        val bottom = headH + (state.rowTop(r + 1) - state.scrollY) * u
+                        val top = headH + (state.rowTop(r) - state.scrollY) * u
+                        row = if (abs(p.y - bottom) <= zone) r else if (r > 0 && abs(p.y - top) <= zone) r - 1 else -1
+                    }
+                    if ((col < 0 && row < 0) || state.readOnly) return@awaitEachGesture
+                    down.consume()
+                    fling?.cancel()
+                    val edge = if (col >= 0) "c$col" else "r$row"
+                    if (edge == lastEdge && down.uptimeMillis - lastUp < viewConfiguration.doubleTapTimeoutMillis) {
+                        lastEdge = ""
+                        if (col >= 0) state.autofitCol(col) else state.autofitRow(row)
+                        while (true) { val e = awaitPointerEvent(PointerEventPass.Initial); e.changes.forEach { it.consume() }; if (e.changes.none { it.pressed }) break }
+                        return@awaitEachGesture
+                    }
+                    resizing = edge
+                    val start = if (col >= 0) state.colWidth(col) else state.rowHeight(row)
+                    var size = start
+                    var dragged = false
+                    while (true) {
+                        val e = awaitPointerEvent(PointerEventPass.Initial)
+                        val ch = e.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!ch.pressed) { ch.consume(); break }
+                        val d = ch.position - p
+                        size = start + (if (col >= 0) d.x else d.y) / (density.density * state.zoom)
+                        if (abs(if (col >= 0) d.x else d.y) > 1f) dragged = true
+                        if (col >= 0) state.previewColWidth(col, size) else state.previewRowHeight(row, size)
+                        ch.consume()
+                    }
+                    resizing = null
+                    if (dragged) { if (col >= 0) state.setColWidth(col, size) else state.setRowHeight(row, size) }
+                    lastUp = down.uptimeMillis; lastEdge = edge
+                }
+            }
             // Mouse first (Initial pass): click selects, drag extends, right click opens the menu,
             // the wheel scrolls (Ctrl+wheel zooms). Touch falls through to the detectors below.
             .pointerInput(Unit) {
@@ -152,7 +207,7 @@ fun SheetGrid(
                     while (true) {
                         val e = awaitPointerEvent(PointerEventPass.Initial)
                         val ch = e.changes.firstOrNull() ?: continue
-                        if (ch.type != PointerType.Mouse) continue
+                        if (ch.type != PointerType.Mouse || ch.isConsumed) continue
                         when (e.type) {
                             PointerEventType.Scroll -> {
                                 val d = ch.scrollDelta
@@ -387,6 +442,25 @@ fun SheetGrid(
                     drawText(t, topLeft = Offset((headW - t.size.width) / 2, (y0 + y1 - t.size.height) / 2))
                 }
             }
+            // Resize handles: the edges of the selected columns / rows (and the one being dragged).
+            if (!state.readOnly) {
+                val hr = 5f * density.density
+                val ec = sel.endCol.toInt(); val er = sel.endRow.toInt()
+                val dragC = resizing?.takeIf { it.startsWith("c") }?.drop(1)?.toIntOrNull()
+                val dragR = resizing?.takeIf { it.startsWith("r") }?.drop(1)?.toIntOrNull()
+                val hx = sx((dragC ?: ec) + 1)
+                if (hx > headW) {
+                    drawLine(Accent, Offset(hx, 0f), Offset(hx, headH), 2f * density.density)
+                    drawCircle(Color.White, hr + 1.5f * density.density, Offset(hx, headH / 2)); drawCircle(Accent, hr, Offset(hx, headH / 2))
+                    if (dragC != null) drawLine(Accent.copy(alpha = .6f), Offset(hx, headH), Offset(hx, h), 1.5f * density.density)
+                }
+                val hy = sy((dragR ?: er) + 1)
+                if (hy > headH) {
+                    drawLine(Accent, Offset(0f, hy), Offset(headW, hy), 2f * density.density)
+                    drawCircle(Color.White, hr + 1.5f * density.density, Offset(headW / 2, hy)); drawCircle(Accent, hr, Offset(headW / 2, hy))
+                    if (dragR != null) drawLine(Accent.copy(alpha = .6f), Offset(headW, hy), Offset(w, hy), 1.5f * density.density)
+                }
+            }
             drawRect(HeaderBg, Offset.Zero, Size(headW, headH))
             drawLine(Color(0xFFCBD5D1), Offset(headW, 0f), Offset(headW, h))
             drawLine(Color(0xFFCBD5D1), Offset(0f, headH), Offset(w, headH))
@@ -426,6 +500,10 @@ fun SheetGrid(
             HorizontalDivider()
             item("แทรกแถว", GridAction.InsertRow); item("ลบแถว", GridAction.DeleteRow)
             item("แทรกคอลัมน์", GridAction.InsertCol); item("ลบคอลัมน์", GridAction.DeleteCol)
+            HorizontalDivider()
+            item("ความกว้างคอลัมน์…", GridAction.ColWidth); item("ความสูงแถว…", GridAction.RowHeight)
+            item("ปรับความกว้างพอดีอัตโนมัติ", GridAction.AutofitCol); item("ปรับความสูงพอดีอัตโนมัติ", GridAction.AutofitRow)
+            item("ซ่อนคอลัมน์", GridAction.HideCol); item("ซ่อนแถว", GridAction.HideRow); item("ยกเลิกการซ่อน", GridAction.Unhide)
             HorizontalDivider()
             item("เรียง ก → ฮ / A → Z", GridAction.SortAsc); item("เรียง ฮ → ก / Z → A", GridAction.SortDesc)
         }

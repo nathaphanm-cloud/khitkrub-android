@@ -25,6 +25,7 @@ import uniffi.khitkrub_ffi.KhitKrubDocument
 import uniffi.khitkrub_ffi.SelectionInfo
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** What the screen does for shortcuts that need Android (clipboard, files). */
 interface SheetHost {
@@ -60,6 +61,8 @@ class SheetState(doc: KhitKrubDocument, val host: SheetHost, zoom: Float, var re
     // Geometry: left edge of every column / top of every row in sheet units, prefix sums.
     private var colX = FloatArray(1)
     private var rowY = FloatArray(1)
+    private var colW = FloatArray(0)
+    private var rowH = FloatArray(0)
     val usedRows get() = info.maxRow.toInt()
     val usedCols get() = info.maxCol.toInt()
     private var extraRows = 0
@@ -109,11 +112,53 @@ class SheetState(doc: KhitKrubDocument, val host: SheetHost, zoom: Float, var re
     private fun rebuildGeometry() {
         val rows = min(1_048_576, max(usedRows + 200, 300) + extraRows)
         val cols = min(16_384, max(usedCols + 26, 40) + extraCols)
-        val cw = doc.colWidths(0u, (cols - 1).toUInt())
-        val rh = doc.rowHeights(0u, (rows - 1).toUInt())
-        colX = FloatArray(cols + 1).also { a -> for (i in 0 until cols) a[i + 1] = a[i] + cw[i] }
-        rowY = FloatArray(rows + 1).also { a -> for (i in 0 until rows) a[i + 1] = a[i] + rh[i] }
+        colW = doc.colWidths(0u, (cols - 1).toUInt()).toFloatArray()
+        rowH = doc.rowHeights(0u, (rows - 1).toUInt()).toFloatArray()
+        colX = FloatArray(cols + 1).also { a -> for (i in 0 until cols) a[i + 1] = a[i] + colW[i] }
+        rowY = FloatArray(rows + 1).also { a -> for (i in 0 until rows) a[i + 1] = a[i] + rowH[i] }
     }
+
+    // Row and column sizes ---------------------------------------------------------------------
+
+    fun colWidth(c: Int): Float = if (c < colW.size) colW[c] else 64f
+    fun rowHeight(r: Int): Float = if (r < rowH.size) rowH[r] else 20f
+
+    /** While dragging a header edge: the new size shows at once, before it is applied. */
+    fun previewColWidth(c: Int, w: Float) {
+        if (c >= colW.size) return
+        colW[c] = w.coerceIn(2f, 2000f)
+        for (i in c until colW.size) colX[i + 1] = colX[i] + colW[i]
+        revision++
+    }
+
+    fun previewRowHeight(r: Int, h: Float) {
+        if (r >= rowH.size) return
+        rowH[r] = h.coerceIn(2f, 1000f)
+        for (i in r until rowH.size) rowY[i + 1] = rowY[i] + rowH[i]
+        revision++
+    }
+
+    /** The columns a size applies to: the selected whole columns when `c` is one of them, else `c`. */
+    private fun colsFor(c: Int): String {
+        val whole = selection.startRow.toInt() == 0 && selection.endRow.toInt() >= max(usedRows, 99)
+        val (a, b) = if (whole && c in selection.startCol.toInt()..selection.endCol.toInt()) selection.startCol.toInt() to selection.endCol.toInt() else c to c
+        return uniffi.khitkrub_ffi.columnName(a.toUInt()) + ":" + uniffi.khitkrub_ffi.columnName(b.toUInt())
+    }
+
+    private fun rowsFor(r: Int): String {
+        val whole = selection.startCol.toInt() == 0 && selection.endCol.toInt() >= max(usedCols, 25)
+        val (a, b) = if (whole && r in selection.startRow.toInt()..selection.endRow.toInt()) selection.startRow.toInt() to selection.endRow.toInt() else r to r
+        return "${a + 1}:${b + 1}"
+    }
+
+    fun setColWidth(c: Int, w: Float) { run("home.columnWidth", JSONObject().put("cols", colsFor(c)).put("width", w.roundToInt().coerceAtLeast(2))) }
+    fun setRowHeight(r: Int, h: Float) { run("home.rowHeight", JSONObject().put("rows", rowsFor(r)).put("height", h.roundToInt().coerceAtLeast(2))) }
+    fun autofitCol(c: Int) { run("home.autofitColumnWidth", JSONObject().put("cols", colsFor(c))) }
+    fun autofitRow(r: Int) { run("home.autofitRowHeight", JSONObject().put("rows", rowsFor(r))) }
+
+    /** The selection's columns / rows, for the menus. */
+    val selCols: String get() = uniffi.khitkrub_ffi.columnName(selection.startCol) + ":" + uniffi.khitkrub_ffi.columnName(selection.endCol)
+    val selRows: String get() = "${selection.startRow.toInt() + 1}:${selection.endRow.toInt() + 1}"
 
     fun colLeft(c: Int): Float = if (c < colX.size) colX[c] else colX.last() + (c - colX.size + 1) * 64f
     fun rowTop(r: Int): Float = if (r < rowY.size) rowY[r] else rowY.last() + (r - rowY.size + 1) * 20f

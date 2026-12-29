@@ -101,6 +101,7 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
     var menu by remember { mutableStateOf(false) }
     var findOpen by remember { mutableStateOf(false) }
     var renameSheet by remember { mutableStateOf<Int?>(null) }
+    var sizeDialog by remember { mutableStateOf<String?>(null) }
     @Suppress("UNUSED_VARIABLE") val rev = state.revision
 
     LaunchedEffect(Unit) { gridFocus.requestFocus() }
@@ -129,7 +130,10 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
                     item(if (state.readOnly) "ปิดโหมดอ่านอย่างเดียว" else "เปิดโหมดอ่านอย่างเดียว") { onToggleReadOnly() }
                     item(if (state.gridlines) "ซ่อนเส้นตาราง" else "แสดงเส้นตาราง") { onToggleGridlines() }
                     item("ตรึงแถวบนสุด") { state.run("view.freezeTopRow") }
-                    item("ปรับความกว้างคอลัมน์อัตโนมัติ") { state.run("home.autofitColumnWidth") }
+                    item("ความกว้างคอลัมน์…") { sizeDialog = "col" }
+                    item("ความสูงแถว…") { sizeDialog = "row" }
+                    item("ปรับความกว้างคอลัมน์อัตโนมัติ") { state.run("home.autofitColumnWidth", JSONObject().put("cols", state.selCols)) }
+                    item("ปรับความสูงแถวอัตโนมัติ") { state.run("home.autofitRowHeight", JSONObject().put("rows", state.selRows)) }
                     HorizontalDivider()
                     item("ซูม 100%") { state.zoomTo(1f) }
                 }
@@ -175,6 +179,13 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
                 GridAction.DeleteCol -> state.run("home.deleteColumns", JSONObject().put("cols", colSpan(state)))
                 GridAction.SortAsc -> state.run("data.sortAscending")
                 GridAction.SortDesc -> state.run("data.sortDescending")
+                GridAction.ColWidth -> sizeDialog = "col"
+                GridAction.RowHeight -> sizeDialog = "row"
+                GridAction.AutofitCol -> state.run("home.autofitColumnWidth", JSONObject().put("cols", state.selCols))
+                GridAction.AutofitRow -> state.run("home.autofitRowHeight", JSONObject().put("rows", state.selRows))
+                GridAction.HideCol -> state.run("home.hideColumns", JSONObject().put("cols", state.selCols))
+                GridAction.HideRow -> state.run("home.hideRows", JSONObject().put("rows", state.selRows))
+                GridAction.Unhide -> { state.run("home.unhideRows", JSONObject().put("rows", state.selRows)); state.run("home.unhideColumns", JSONObject().put("cols", state.selCols)) }
             }
         }
 
@@ -188,6 +199,7 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
     state.findRequest = { findOpen = true }
     if (findOpen) FindDialog(state) { findOpen = false; gridFocus.requestFocus() }
     renameSheet?.let { i -> RenameSheetDialog(state, i) { renameSheet = null } }
+    sizeDialog?.let { k -> SizeDialog(state, k == "col") { sizeDialog = null; gridFocus.requestFocus() } }
 }
 
 private fun colSpan(s: SheetState): String {
@@ -328,5 +340,40 @@ private fun RenameSheetDialog(state: SheetState, index: Int, onClose: () -> Unit
                 TextButton(onClick = onClose) { Text("ยกเลิก") }
             }
         },
+    )
+}
+
+/** Column width / row height in pixels (as Excel's dialogs: 64 × 20 by default), for the selection. */
+@Composable
+private fun SizeDialog(state: SheetState, column: Boolean, onClose: () -> Unit) {
+    val now = if (column) state.colWidth(state.selection.startCol.toInt()) else state.rowHeight(state.selection.startRow.toInt())
+    var text by remember { mutableStateOf(now.toInt().toString()) }
+    val target = if (column) "คอลัมน์ ${state.selCols}" else "แถว ${state.selRows}"
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(if (column) "ความกว้างคอลัมน์" else "ความสูงแถว") },
+        text = {
+            Column {
+                Text(target, color = Color(0xFF6B7280), fontSize = 13.sp)
+                OutlinedTextField(text, { t -> text = t.filter { it.isDigit() }.take(4) }, label = { Text("พิกเซล") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    (if (column) listOf(48, 64, 100, 150, 220) else listOf(20, 28, 40, 60)).forEach { v ->
+                        Box(Modifier.clip(RoundedCornerShape(12.dp)).border(1.dp, Color(0xFFD7DEDC), RoundedCornerShape(12.dp)).clickable { text = v.toString() }.padding(horizontal = 10.dp, vertical = 4.dp)) { Text("$v", fontSize = 13.sp) }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val v = text.toIntOrNull()
+                if (v != null && v > 0) {
+                    if (column) state.run("home.columnWidth", JSONObject().put("cols", state.selCols).put("width", v))
+                    else state.run("home.rowHeight", JSONObject().put("rows", state.selRows).put("height", v))
+                }
+                onClose()
+            }) { Text("ตกลง") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("ยกเลิก") } },
     )
 }
