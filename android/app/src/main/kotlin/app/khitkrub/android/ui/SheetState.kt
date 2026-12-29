@@ -257,7 +257,7 @@ class SheetState(doc: KhitKrubDocument, val host: SheetHost, zoom: Float, var re
         if (readOnly) return
         val text = typed ?: doc.editText(selection.activeRow, selection.activeCol)
         editValue = TextFieldValue(text, TextRange(text.length))
-        editInFormulaBar = inFormulaBar
+        editInFormulaBar = true // the formula bar is the only editor (inFormulaBar kept for callers)
         editing = true
         editSession++
     }

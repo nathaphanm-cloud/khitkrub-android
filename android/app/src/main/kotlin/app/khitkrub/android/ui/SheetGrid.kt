@@ -152,7 +152,7 @@ fun SheetGrid(
         if (!state.editing) { shrunkBy[0] = 0; shrunkBy[1] = 0; return@LaunchedEffect }
         if (shrunkBy[0] == 0) { shrunkBy[0] = hgt; shrunkBy[1] = hgt }
         shrunkBy[1] = min(shrunkBy[1], hgt)
-        val keyboardGap = 120f * density.density
+        val keyboardGap = 180f * density.density // more than the formula bar can grow (150 dp)
         if (shrunkBy[0] - shrunkBy[1] > keyboardGap && hgt - shrunkBy[1] > keyboardGap) {
             state.commitEdit(0, 0); gridFocus.requestFocus()
         }

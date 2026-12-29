@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -105,6 +106,10 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
     @Suppress("UNUSED_VARIABLE") val rev = state.revision
 
     LaunchedEffect(Unit) { gridFocus.requestFocus() }
+    // Every edit (double-tap, the keyboard button, a key typed on the grid) types in the formula bar.
+    LaunchedEffect(state.editSession) {
+        if (state.editing) { formulaFocus.requestFocus(); keyboard?.show() }
+    }
     // Back while typing: keep the entry and close the keyboard, don't leave the workbook.
     androidx.activity.compose.BackHandler(enabled = state.editing) {
         state.commitEdit(0, 0)
@@ -149,7 +154,9 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
         if (!state.readOnly) Toolbar(state, gridFocus)
 
         // Formula bar: the name box and a real text field (Thai IME, voice typing, paste).
-        Row(Modifier.fillMaxWidth().height(40.dp).border(0.5.dp, Color(0xFFD7DEDC)), verticalAlignment = Alignment.CenterVertically) {
+        // Typing always happens here (no editor floating over the grid): it grows to a few lines
+        // for long text, and the cell below stays visible.
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).border(0.5.dp, if (state.editing) Teal else Color(0xFFD7DEDC)), verticalAlignment = Alignment.CenterVertically) {
             Text(state.selection.name, Modifier.width(76.dp).padding(start = 8.dp), fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
             VerticalDivider()
             Icon(Icons.Filled.Functions, null, Modifier.padding(horizontal = 6.dp).size(18.dp), tint = Teal)
@@ -162,11 +169,12 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
                 value = shown,
                 onValueChange = { if (state.editing) state.editValue = it },
                 readOnly = state.readOnly,
-                singleLine = true,
-                textStyle = TextStyle(fontSize = 15.sp),
+                singleLine = !state.editing,
+                maxLines = if (state.editing) 6 else 1,
+                textStyle = TextStyle(fontSize = 16.sp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { state.commitEdit(1, 0); gridFocus.requestFocus() }),
-                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).focusRequester(formulaFocus)
+                modifier = Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 8.dp).heightIn(max = 150.dp).focusRequester(formulaFocus)
                     .onFocusChanged { if (it.isFocused && !state.editing && !state.readOnly) state.beginEdit(null, inFormulaBar = true) }
                     .onPreviewKeyEvent { e -> state.onEditorKey(e) { gridFocus.requestFocus() } },
             )
