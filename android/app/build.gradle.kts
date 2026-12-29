@@ -15,8 +15,8 @@ android {
         applicationId = "app.khitkrub.android"
         minSdk = 30 // Android 11+
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.20.0-android.7"
+        versionCode = 8
+        versionName = "0.20.0-android.8"
     }
 
     // Release key: ~/android/keystore.properties (or KHITKRUB_KEYSTORE_PROPERTIES), kept out of git.

@@ -156,9 +156,9 @@ fun SheetScreen(state: SheetState, onFile: (FileAction) -> Unit, onToggleReadOnl
         // Formula bar: the name box and a real text field (Thai IME, voice typing, paste).
         // Typing always happens here (no editor floating over the grid): it grows to a few lines
         // for long text, and the cell below stays visible.
-        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).border(0.5.dp, if (state.editing) Teal else Color(0xFFD7DEDC)), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp, max = 160.dp).border(0.5.dp, if (state.editing) Teal else Color(0xFFD7DEDC)), verticalAlignment = Alignment.CenterVertically) {
             Text(state.selection.name, Modifier.width(76.dp).padding(start = 8.dp), fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-            VerticalDivider()
+            VerticalDivider(Modifier.height(24.dp))
             Icon(Icons.Filled.Functions, null, Modifier.padding(horizontal = 6.dp).size(18.dp), tint = Teal)
             if (state.editing) {
                 IconButton(onClick = { state.cancelEdit(); gridFocus.requestFocus() }, Modifier.size(32.dp)) { Icon(Icons.Filled.Close, "ยกเลิก", tint = Color(0xFFB91C1C)) }
